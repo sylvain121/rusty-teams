@@ -18,8 +18,9 @@ pub use schedule::{
     parse_created_event,
 };
 
-const QUERY_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+const QUERY_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 const NAIVE_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
+const SERVER_ERROR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResponseType {
@@ -230,9 +231,7 @@ impl<T: CardTransport> Calendar<T> {
     pub fn with_transport(transport: T, mt_region: &str) -> Self {
         Calendar {
             transport,
-            url: format!(
-                "https://teams.cloud.microsoft/api/mt/{mt_region}/v2.1/me/calendars/calendarView"
-            ),
+            url: format!("https://teams.cloud.microsoft/api/mt/{mt_region}/beta/me/calendarEvents"),
             create_url: format!(
                 "https://teams.cloud.microsoft/api/mt/{mt_region}/beta/me/calendarEvents/privateMeeting/schedulingService/create"
             ),
@@ -253,7 +252,13 @@ impl<T: CardTransport> Calendar<T> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<CalendarEvent>> {
-        let answer = self.view_response(start, end).await?;
+        let mut answer = self.view_response(start, end).await?;
+        // The middle tier fetches on-prem appointments through EWS, which occasionally
+        // answers 5xx while the mailbox is busy. One retry keeps the poll green.
+        if answer.status >= 500 {
+            tokio::time::sleep(SERVER_ERROR_RETRY_DELAY).await;
+            answer = self.view_response(start, end).await?;
+        }
         if !answer.is_success() {
             return Err(Error::Session(session::Error::api(
                 answer.status,
@@ -270,7 +275,7 @@ impl<T: CardTransport> Calendar<T> {
         end: DateTime<Utc>,
     ) -> Result<ApiResponse> {
         let url = format!(
-            "{}?startDate={}&endDate={}",
+            "{}?StartDate={}&EndDate={}",
             self.url,
             start.format(QUERY_TIME_FORMAT),
             end.format(QUERY_TIME_FORMAT)
@@ -736,6 +741,29 @@ mod tests {
         }
     }
 
+    /// Fails the first call with 500 and answers the retry with the fixture.
+    struct RecoversOnce {
+        body: Value,
+        calls: Mutex<usize>,
+    }
+
+    impl CardTransport for RecoversOnce {
+        async fn send(&self, _request: Request, _scope: Scope) -> Result<ApiResponse> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let (status, body) = if *calls == 1 {
+                (500, serde_json::json!({"errorCode": "DownstreamServiceHttpRequestFailed"}))
+            } else {
+                (200, self.body.clone())
+            };
+            Ok(ApiResponse {
+                status,
+                body,
+                retry_after: None,
+            })
+        }
+    }
+
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/calendar_view.json")).unwrap()
     }
@@ -1042,8 +1070,26 @@ mod tests {
         let sent = calendar.transport.sent.lock().unwrap();
         assert_eq!(
             sent[0].0.url,
-            "https://teams.cloud.microsoft/api/mt/emea/v2.1/me/calendars/calendarView?startDate=2026-10-12T00:00:00Z&endDate=2026-10-19T00:00:00Z"
+            "https://teams.cloud.microsoft/api/mt/emea/beta/me/calendarEvents?StartDate=2026-10-12T00:00:00.000Z&EndDate=2026-10-19T00:00:00.000Z"
         );
         assert_eq!(sent[0].1, spaces_scope());
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_retried_once() {
+        let calendar = Calendar::with_transport(
+            RecoversOnce {
+                body: fixture(),
+                calls: Mutex::new(0),
+            },
+            "emea",
+        );
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 0, 0, 0).unwrap();
+        let events = calendar
+            .calendar_view(start, start + Duration::days(7))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(*calendar.transport.calls.lock().unwrap(), 2);
     }
 }
