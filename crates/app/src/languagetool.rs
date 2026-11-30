@@ -15,8 +15,8 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Global, HighlightStyle, SharedString,
-    Subscription, Task, UnderlineStyle, WeakEntity, Window, hsla, px,
+    App, AppContext as _, Context, Entity, Global, HighlightStyle, SharedString, Subscription,
+    Task, UnderlineStyle, WeakEntity, Window, hsla, px,
 };
 use serde::Deserialize;
 
@@ -85,7 +85,6 @@ struct FieldState {
     version: u64,
     suggestions: Vec<Suggestion>,
     pending: Option<Task<()>>,
-    window: Option<AnyWindowHandle>,
 }
 
 struct LanguageTool {
@@ -156,20 +155,14 @@ pub fn set_enabled(enabled: bool, cx: &mut App) {
 pub fn input(state: &Entity<InputState>, cx: &mut App) -> Input {
     ensure_input(state, cx);
     let field = state.entity_id().as_u64();
-    Input::new(state).context_menu(move |menu, window, cx| {
-        remember_window(field, window, cx);
-        build_menu(field, menu, window, cx)
-    })
+    Input::new(state).context_menu(move |menu, window, cx| build_menu(field, menu, window, cx))
 }
 
 /// Build a textarea wired to the proofreader.
 pub fn textarea(state: &Entity<TextareaState>, cx: &mut App) -> Textarea {
     ensure_textarea(state, cx);
     let field = state.entity_id().as_u64();
-    Textarea::new(state).context_menu(move |menu, window, cx| {
-        remember_window(field, window, cx);
-        build_menu(field, menu, window, cx)
-    })
+    Textarea::new(state).context_menu(move |menu, window, cx| build_menu(field, menu, window, cx))
 }
 
 fn service(cx: &mut App) -> Option<Entity<LanguageTool>> {
@@ -209,7 +202,6 @@ fn ensure_input(state: &Entity<InputState>, cx: &mut App) {
                 version: 0,
                 suggestions: Vec::new(),
                 pending: None,
-                window: None,
             },
         );
     });
@@ -245,7 +237,6 @@ fn ensure_textarea(state: &Entity<TextareaState>, cx: &mut App) {
                 version: 0,
                 suggestions: Vec::new(),
                 pending: None,
-                window: None,
             },
         );
     });
@@ -372,46 +363,39 @@ impl LanguageTool {
         else {
             return;
         };
-        let Some(window) = entry.window else {
-            return;
-        };
         let replacement = suggestion.replacements[0].to_string();
         let range = suggestion.range.clone();
-        match &entry.field {
-            Field::Input { state, .. } => {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                let _ = cx.update_window(window, |_root, window, cx| {
-                    state.update(cx, |state, cx| {
-                        state.apply_edits(&[(range, replacement)], window, cx)
-                    });
-                });
-            }
-            Field::Textarea { state, .. } => {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                let _ = cx.update_window(window, |_root, window, cx| {
-                    state.update(cx, |state, cx| {
-                        state.apply_edits(&[(range, replacement)], window, cx)
-                    });
-                });
-            }
-        }
+        let target = match &entry.field {
+            Field::Input { state, .. } => state.upgrade().map(PendingEdit::Input),
+            Field::Textarea { state, .. } => state.upgrade().map(PendingEdit::Textarea),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let id = match &target {
+            PendingEdit::Input(state) => state.entity_id(),
+            PendingEdit::Textarea(state) => state.entity_id(),
+        };
+        // A native-menu action is dispatched while the window is checked out
+        // for an update, so both `update_window` and `with_window` would fail
+        // here. Wait for the effect cycle, then find the entity's current
+        // window (a handle captured when the menu opened may be stale).
+        cx.defer(move |cx| {
+            cx.with_window(id, |window, cx| match target {
+                PendingEdit::Input(state) => state.update(cx, |state, cx| {
+                    state.apply_edits(&[(range, replacement)], window, cx)
+                }),
+                PendingEdit::Textarea(state) => state.update(cx, |state, cx| {
+                    state.apply_edits(&[(range, replacement)], window, cx)
+                }),
+            });
+        });
     }
 }
 
-fn remember_window(field: u64, window: &mut Window, cx: &mut App) {
-    let Some(service) = service(cx) else {
-        return;
-    };
-    let handle = window.window_handle();
-    service.update(cx, |this, _| {
-        if let Some(entry) = this.fields.get_mut(&field) {
-            entry.window = Some(handle);
-        }
-    });
+enum PendingEdit {
+    Input(Entity<InputState>),
+    Textarea(Entity<TextareaState>),
 }
 
 fn build_menu(field: u64, menu: NativeMenu, _window: &mut Window, cx: &mut App) -> NativeMenu {
@@ -548,6 +532,54 @@ fn byte_index(text: &str, offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Context, IntoElement, ParentElement as _, Render, TestAppContext, Window, div};
+
+    struct Harness {
+        input: Entity<TextareaState>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(crate::languagetool::textarea(&self.input, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn applying_a_suggestion_replaces_the_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(init);
+
+        let (harness, window_cx) = cx.add_window_view(|window, cx| Harness {
+            input: cx.new(|cx| TextareaState::new(window, cx)),
+        });
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            harness.update(cx, |this, cx| {
+                this.input.update(cx, |input, cx| {
+                    input.set_value("This is a testt with a mistke.", window, cx)
+                });
+            });
+        });
+
+        let field = window_cx.update(|_, cx| harness.read(cx).input.entity_id().as_u64());
+        window_cx.update(|_, cx| {
+            service(cx).unwrap().update(cx, |this, _| {
+                this.fields.get_mut(&field).unwrap().suggestions = vec![Suggestion {
+                    range: 10..15,
+                    message: "Spelling mistake".into(),
+                    replacements: vec!["test".into()],
+                }];
+            });
+        });
+
+        // The action arrives on the global listener, which defers the edit
+        // until the window is back in the app's window map.
+        window_cx.dispatch_action(ApplySuggestion { field, index: 0 });
+        window_cx.run_until_parked();
+
+        let value = window_cx.update(|_, cx| harness.read(cx).input.read(cx).value().to_string());
+        assert_eq!(value, "This is a test with a mistke.");
+    }
 
     #[test]
     fn offsets_follow_utf16_units() {
