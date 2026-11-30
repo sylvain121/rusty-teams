@@ -60,6 +60,13 @@ impl AppState {
                         );
                     }
                 }
+                Err(error) if mailbox_settings_unavailable(&error) => {
+                    // On-prem or inactive mailboxes have no Exchange Online settings.
+                    // The local work-hour defaults stay, so this is not a failure.
+                    crate::diagnostics::record(
+                        "calendar: mailbox settings unavailable for this mailbox; using local defaults",
+                    );
+                }
                 Err(error) => crate::diagnostics::record(format!(
                     "calendar: mailbox work hours not read: {error}"
                 )),
@@ -112,6 +119,13 @@ impl AppState {
         self.update_calendar_prefs(|prefs| prefs.work_hours = previous, cx);
         self.raise_notice(tr("settings.calendar.work_hours_not_saved"), None, cx);
     }
+}
+
+fn mailbox_settings_unavailable(error: &graph::Error) -> bool {
+    matches!(
+        error,
+        graph::Error::Session(session::Error::Api { status: 404, .. })
+    )
 }
 
 fn work_hours_from(mailbox: &MailboxWorkingHours) -> WorkHours {
@@ -202,5 +216,21 @@ mod tests {
             })
         });
         assert_eq!(load_calendar_prefs(&store).work_hours, WorkHours::default());
+    }
+
+    #[test]
+    fn a_missing_mailbox_settings_answer_is_not_a_failure() {
+        let missing = graph::Error::Session(session::Error::api(
+            404,
+            "https://graph.microsoft.com/v1.0/me/mailboxSettings",
+            serde_json::json!({}),
+        ));
+        assert!(super::mailbox_settings_unavailable(&missing));
+        let other = graph::Error::Session(session::Error::api(
+            500,
+            "https://graph.microsoft.com/v1.0/me/mailboxSettings",
+            serde_json::json!({}),
+        ));
+        assert!(!super::mailbox_settings_unavailable(&other));
     }
 }
