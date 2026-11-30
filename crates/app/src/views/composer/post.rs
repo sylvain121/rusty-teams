@@ -1,4 +1,4 @@
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -411,7 +411,7 @@ impl Composer {
                         .h(px(COMPOSER_BANNER_HEIGHT))
                         .child(
                             headline_style(div().w_full()).child(
-                                Input::new(&draft.headline)
+                                crate::languagetool::input(&draft.headline, cx)
                                     .appearance(false)
                                     .bordered(false)
                                     .text_center()
@@ -489,7 +489,7 @@ impl Composer {
                         .py(px(6.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(
-                            Input::new(&subject)
+                            crate::languagetool::input(&subject, cx)
                                 .appearance(false)
                                 .bordered(false)
                                 .h(px(SUBJECT_SIZE * SUBJECT_LINE))

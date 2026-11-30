@@ -1,6 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{Disableable as _, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -126,7 +126,10 @@ impl Render for CreateChannelForm {
         v_flex()
             .debug_selector(|| "create-channel".into())
             .gap(px(FIELD_GAP))
-            .child(labeled("Channel name", Input::new(&self.name)))
+            .child(labeled(
+                "Channel name",
+                crate::languagetool::input(&self.name, cx),
+            ))
             .when_some(problem, |form, problem| {
                 form.child(
                     div()
@@ -137,7 +140,7 @@ impl Render for CreateChannelForm {
             })
             .child(labeled(
                 "Description (optional)",
-                Input::new(&self.description),
+                crate::languagetool::input(&self.description, cx),
             ))
             .child(labeled("Choose a channel type", self.privacy_options(cx)))
     }

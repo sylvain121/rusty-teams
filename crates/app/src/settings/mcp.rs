@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -587,7 +587,7 @@ impl McpView {
                 div()
                     .w(px(PORT_WIDTH))
                     .flex_none()
-                    .child(Input::new(&self.port_input)),
+                    .child(crate::languagetool::input(&self.port_input, cx)),
             ))
             .when(self.port_invalid, |tab| {
                 tab.child(
@@ -848,7 +848,7 @@ impl McpView {
                     .child(icon(IconName::Search, 14., theme::text_muted()))
                     .child(
                         div().flex_1().child(
-                            Input::new(&self.search_input)
+                            crate::languagetool::input(&self.search_input, cx)
                                 .appearance(false)
                                 .bordered(false),
                         ),

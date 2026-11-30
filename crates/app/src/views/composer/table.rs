@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use gpui_kit::component::input::{
-    Copy, Cut, InlineToken, InputEvent, Paste, Textarea, TextareaState,
-};
+use gpui_kit::component::input::{Copy, Cut, InlineToken, InputEvent, Paste, TextareaState};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -688,6 +686,7 @@ impl Composer {
         token_id: &str,
         width: Pixels,
         selected: bool,
+        cx: &mut App,
     ) -> Option<AnyElement> {
         let view = self.tables.get(token_id)?;
         let rows = view.cells.iter().map(|inputs| {
@@ -705,7 +704,7 @@ impl Composer {
                         .border_color(theme::border_strong())
                         .when(selected, |cell| cell.bg(theme::selection()))
                         .child(
-                            Textarea::new(input)
+                            crate::languagetool::textarea(input, cx)
                                 .appearance(false)
                                 .bordered(false)
                                 .small()

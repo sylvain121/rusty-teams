@@ -4,7 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEvent, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
@@ -154,7 +154,7 @@ impl StatusMessageDialog {
             )
     }
 
-    fn field(&self) -> Div {
+    fn field(&self, cx: &mut App) -> Div {
         v_flex()
             .w_full()
             .gap(px(4.))
@@ -165,7 +165,11 @@ impl StatusMessageDialog {
                     .py(px(6.))
                     .rounded(px(6.))
                     .bg(theme::popup_hover())
-                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                    .child(
+                        crate::languagetool::textarea(&self.input, cx)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
             )
             .child(
                 div()
@@ -273,7 +277,7 @@ impl Render for StatusMessageDialog {
                     .occlude()
                     .capture_key_down(cx.listener(Self::on_key_down))
                     .child(self.header(cx))
-                    .child(self.field())
+                    .child(self.field(cx))
                     .child(
                         Checkbox::new("status-message-pinned")
                             .label("Show when people message me")

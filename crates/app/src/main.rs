@@ -10,6 +10,7 @@ pub mod agents;
 pub mod call;
 mod i18n;
 mod inline_video;
+mod languagetool;
 #[cfg(test)]
 mod layout_guard;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -340,6 +341,7 @@ fn main() {
                 state
             });
             views::shell::install_globals(&state, user_input, cx);
+            languagetool::init(cx);
             agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
             agents::install(state.clone(), cx);
             agent_direct::install(state.clone(), cx);

@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use gpui_kit::component::{
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEvent, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -406,10 +406,11 @@ impl ToastView {
                         theme::border_strong()
                     })
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                        div().flex_1().min_w_0().child(
+                            crate::languagetool::textarea(&self.input, cx)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
                     )
                     .child(send),
             )
@@ -631,7 +632,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui_kit::component::input::{Textarea, TextareaState};
+    use gpui_kit::component::input::TextareaState;
     use gpui_kit::{
         AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
         Modifiers, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
@@ -646,7 +647,7 @@ mod tests {
     }
 
     impl Render for ToastHarness {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let card_clicks = self.card_clicks.clone();
             div()
                 .id("toast-card")
@@ -655,7 +656,7 @@ mod tests {
                 .child(
                     keep_clicks_in_toast(div().id("toast-reply-field"))
                         .w(px(300.))
-                        .child(Textarea::new(&self.input)),
+                        .child(crate::languagetool::textarea(&self.input, cx)),
                 )
         }
     }

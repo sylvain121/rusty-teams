@@ -453,6 +453,7 @@ impl ConversationView {
                 now: Utc::now(),
             },
             &run,
+            cx,
         )
     }
 

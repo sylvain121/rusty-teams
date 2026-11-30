@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -15,8 +15,8 @@ use gpui_kit::component::{
     input::{
         Backspace, Copy, Cut, Delete, Enter, Escape, IndentInline, InlineToken, InputContent,
         InputEvent, InputState, MoveDown, MoveRight, MoveUp, OutdentInline,
-        RangeDecorationCollection, Redo, TextDecorationCollection, Textarea, TextareaMode,
-        TextareaState, Undo,
+        RangeDecorationCollection, Redo, TextDecorationCollection, TextareaMode, TextareaState,
+        Undo,
     },
     popover::Popover,
     tooltip::Tooltip,
@@ -2774,11 +2774,15 @@ impl Composer {
                             .ok();
                     }),
                 },
+                cx,
             ),
             None => {
                 let state_of = |button| ButtonState::enabled(self.format_state(button, &range));
-                let mut overlay = |button| match button {
-                    FormatButton::FontSize => self.render_format_popup(FormatPopup::FontSize, cx),
+                let font_size_popup = Rc::new(RefCell::new(
+                    self.render_format_popup(FormatPopup::FontSize, cx),
+                ));
+                let mut overlay = move |button| match button {
+                    FormatButton::FontSize => font_size_popup.borrow_mut().take(),
                     _ => None,
                 };
                 format_toolbar::render(
@@ -2792,6 +2796,7 @@ impl Composer {
                         }),
                         overlay: &mut overlay,
                     },
+                    cx,
                 )
             }
         };
@@ -3148,7 +3153,7 @@ impl Render for Composer {
         let post_header = self.render_post_header(cx);
         let composer = cx.weak_entity();
         let tokens_composer = composer.clone();
-        let input = Textarea::new(&self.input)
+        let input = crate::languagetool::textarea(&self.input, cx)
             .line_box_height(px(COMPOSER_BUTTON_SIZE))
             .appearance(false)
             .bordered(false)
@@ -3179,8 +3184,8 @@ impl Render for Composer {
                     let width = context.available_width();
                     let selected = context.is_selected();
                     if let Some(table) = tokens_composer
-                        .read_with(cx, |this, _| {
-                            this.render_table_token(&token_id, width, selected)
+                        .update(cx, |this, cx| {
+                            this.render_table_token(&token_id, width, selected, cx)
                         })
                         .ok()
                         .flatten()

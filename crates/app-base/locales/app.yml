@@ -560,6 +560,12 @@ settings:
     up_arrow_detail:
       en: Choose what happens when you press Up arrow at the beginning of the compose box.
       de: Legen Sie fest, was passiert, wenn Sie am Anfang des Eingabefelds die Aufwärtspfeil-Taste drücken.
+    languagetool:
+      en: Grammar and spelling suggestions
+      de: Grammatik- und Rechtschreibvorschläge
+    languagetool_detail:
+      en: Checks text you type with the public LanguageTool service. What you type is sent to api.languagetoolplus.com; passwords, tokens and API keys are never sent.
+      de: Prüft eingegebenen Text mit dem öffentlichen LanguageTool-Dienst. Der Text wird an api.languagetoolplus.com gesendet; Passwörter, Tokens und API-Schlüssel werden nie gesendet.
     translation_not_loaded:
       en: Translation settings not loaded yet
       de: Übersetzungseinstellungen noch nicht geladen
@@ -2155,3 +2161,16 @@ regional:
     us:
       en: United States
       de: Vereinigte Staaten
+languagetool:
+  cut:
+    en: Cut
+    de: Ausschneiden
+  copy:
+    en: Copy
+    de: Kopieren
+  paste:
+    en: Paste
+    de: Einfügen
+  select_all:
+    en: Select All
+    de: Alles auswählen

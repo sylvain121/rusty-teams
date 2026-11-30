@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::DatePicker;
 use gpui_kit::component::date_picker::DatePickerState;
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::time_field::{TimeField, TimeFieldState};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
@@ -190,7 +190,7 @@ impl Render for MeetingForm {
             .gap(px(FIELD_GAP))
             .child(labeled(
                 &tr("calls.meeting.title_label"),
-                Input::new(&self.title),
+                crate::languagetool::input(&self.title, cx),
             ))
             .child(labeled(
                 &tr("calls.meeting.people"),
@@ -223,7 +223,7 @@ impl Render for MeetingForm {
             .child(labeled(&tr("calls.meeting.repeat"), repeat_button))
             .child(labeled(
                 &tr("calls.meeting.details"),
-                Textarea::new(&self.details),
+                crate::languagetool::textarea(&self.details, cx),
             ))
             .child(
                 h_flex()

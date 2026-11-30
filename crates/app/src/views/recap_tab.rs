@@ -10,7 +10,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -343,7 +343,7 @@ fn turn_row(turn: &TranscriptTurn, query: &str) -> Div {
         )
 }
 
-fn transcript_section(view: &RecapView, run: &RecapRun) -> Div {
+fn transcript_section(view: &RecapView, run: &RecapRun, cx: &mut App) -> Div {
     let downloads = h_flex()
         .gap(px(4.))
         .child(download_action(
@@ -392,7 +392,11 @@ fn transcript_section(view: &RecapView, run: &RecapRun) -> Div {
                         .rounded(px(8.))
                         .bg(theme::surface_raised())
                         .child(icon(IconName::Search, 14., theme::text_muted()))
-                        .child(Input::new(view.search).appearance(false).bordered(false)),
+                        .child(
+                            crate::languagetool::input(view.search, cx)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
                 )
                 .child(list)
                 .into_any_element()
@@ -484,7 +488,7 @@ fn files_section(view: &RecapView) -> Option<Div> {
     })
 }
 
-pub fn render_recap(view: RecapView, run: &RecapRun) -> AnyElement {
+pub fn render_recap(view: RecapView, run: &RecapRun, cx: &mut App) -> AnyElement {
     let now_local = Local::now();
     let (offset, today) = (now_local.offset().fix(), now_local.date_naive());
     let body = if view.occurrences.is_empty() && view.files.is_empty() {
@@ -518,7 +522,7 @@ pub fn render_recap(view: RecapView, run: &RecapRun) -> AnyElement {
                         .when(shows_recording(view.details), |column| {
                             column.child(recording_section(&view, run))
                         })
-                        .child(transcript_section(&view, run))
+                        .child(transcript_section(&view, run, cx))
                         .child(attendance_section(&view, offset)),
                 )
             })

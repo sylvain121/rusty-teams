@@ -66,8 +66,12 @@ pub trait MultiLineMode: InputModeKind {}
 impl MultiLineMode for TextareaMode {}
 impl MultiLineMode for EditorMode {}
 
-/// The multi-line modes that own text and range decorations.
-pub trait DecoratedMode: MultiLineMode {
+/// The modes that own text and range decorations.
+///
+/// Single-line inputs carry the same decoration collections as the multi-line
+/// modes. Applications use them for inline proofing marks (spelling, grammar),
+/// which are as useful in a one-line field as in a document.
+pub trait DecoratedMode: InputModeKind {
     #[doc(hidden)]
     fn decoration_collections(
         extras: &mut Self::Extras,
@@ -83,6 +87,26 @@ pub trait DecoratedMode: MultiLineMode {
         &DecorationCollections,
         &DecorationCollections<RangeDecoration>,
     );
+}
+
+impl DecoratedMode for InputMode {
+    fn decoration_collections(
+        extras: &mut InputFieldExtras,
+    ) -> (
+        &mut DecorationCollections,
+        &mut DecorationCollections<RangeDecoration>,
+    ) {
+        (&mut extras.decorations, &mut extras.range_decorations)
+    }
+
+    fn decoration_collections_ref(
+        extras: &InputFieldExtras,
+    ) -> (
+        &DecorationCollections,
+        &DecorationCollections<RangeDecoration>,
+    ) {
+        (&extras.decorations, &extras.range_decorations)
+    }
 }
 
 impl DecoratedMode for TextareaMode {
@@ -397,7 +421,24 @@ impl InputModeKind for InputMode {
     /// validation and number stepping live there: together they are ~120 bytes
     /// and their access sites sit inside the shared edit path, so separating
     /// them would cost more in dispatch than it saves.
-    type Extras = ();
+    type Extras = InputFieldExtras;
+
+    fn reset_annotations(state: &mut InputBaseState<Self>) {
+        state.extras.decorations.clear();
+        state.extras.range_decorations.clear();
+    }
+
+    fn adjust_annotations(
+        state: &mut InputBaseState<Self>,
+        range: &std::ops::Range<usize>,
+        new_len: usize,
+    ) {
+        state.extras.decorations.adjust_for_edit(range, new_len);
+        state
+            .extras
+            .range_decorations
+            .adjust_for_edit(range, new_len);
+    }
 }
 impl InputModeKind for TextareaMode {
     const MULTI_LINE: bool = true;
@@ -419,6 +460,23 @@ impl InputModeKind for TextareaMode {
             .extras
             .range_decorations
             .adjust_for_edit(range, new_len);
+    }
+}
+
+/// What a single-line field adds: application decorations for inline proofing.
+#[derive(Default)]
+pub struct InputFieldExtras {
+    pub(crate) decorations: DecorationCollections,
+    pub(crate) range_decorations: DecorationCollections<RangeDecoration>,
+}
+
+impl InputExtras for InputFieldExtras {
+    fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
+        self.decorations.iter().collect()
+    }
+
+    fn range_decorations(&self, ranges: &[std::ops::Range<usize>]) -> Vec<&RangeDecoration> {
+        self.range_decorations.intersecting(ranges)
     }
 }
 

@@ -6,7 +6,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     menu::{ContextMenuExt as _, PopupMenuItem},
     v_flex,
 };
@@ -389,7 +389,7 @@ fn centered_note(text: &'static str) -> Div {
     centered().child(text)
 }
 
-fn new_folder_row(input: &Entity<InputState>) -> Div {
+fn new_folder_row(input: &Entity<InputState>, cx: &mut App) -> Div {
     h_flex()
         .w_full()
         .flex_none()
@@ -409,7 +409,11 @@ fn new_folder_row(input: &Entity<InputState>) -> Div {
                 .bg(theme::surface())
                 .border_1()
                 .border_color(theme::accent())
-                .child(Input::new(input).appearance(false).bordered(false)),
+                .child(
+                    crate::languagetool::input(input, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
         )
         .child(
             div()
@@ -419,7 +423,7 @@ fn new_folder_row(input: &Entity<InputState>) -> Div {
         )
 }
 
-pub fn render_library(view: LibraryView, run: &SharedRun) -> AnyElement {
+pub fn render_library(view: LibraryView, run: &SharedRun, cx: &mut App) -> AnyElement {
     let toolbar = view.path.map(|path| {
         h_flex()
             .flex_1()
@@ -492,7 +496,7 @@ pub fn render_library(view: LibraryView, run: &SharedRun) -> AnyElement {
     v_flex()
         .size_full()
         .child(header(SharedScope::Library, true, toolbar, run))
-        .children(view.new_folder.map(new_folder_row))
+        .children(view.new_folder.map(|input| new_folder_row(input, cx)))
         .children(view.status.map(|status| {
             div()
                 .px(px(SIDE_PADDING))

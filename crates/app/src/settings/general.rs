@@ -56,7 +56,7 @@ fn startup_rows(center: &Entity<NotificationCenter>, cx: &App) -> [Stateful<Div>
     ]
 }
 
-pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
+pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &mut App) -> Div {
     let settings = center.read(cx).settings();
     v_flex()
         .w_full()
@@ -88,6 +88,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         .children(install_rows(cx))
         .children(update_rows(cx))
         .child(caption(tr("settings.caption.compose_box")))
+        .child(languagetool_toggle(cx))
         .child(account_select(
             app,
             (
@@ -101,6 +102,18 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         ))
         .child(caption(tr("settings.caption.translation")))
         .children(translation_rows(app, cx))
+}
+
+fn languagetool_toggle(cx: &mut App) -> Stateful<Div> {
+    let enabled = crate::languagetool::is_enabled(cx);
+    toggle_row(
+        "settings-languagetool",
+        tr("settings.general.languagetool"),
+        tr("settings.general.languagetool_detail"),
+        theme::text_muted(),
+        enabled,
+    )
+    .on_click(move |_, _, cx| crate::languagetool::set_enabled(!enabled, cx))
 }
 
 fn settings_toggle(

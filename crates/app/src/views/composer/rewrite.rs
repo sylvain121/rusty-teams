@@ -1,7 +1,7 @@
 use gpui_kit::component::fluent::{
     MENU_ITEM_GAP, MENU_ITEM_HEIGHT, MENU_ITEM_PADDING_X, MENU_LIST_PADDING,
 };
-use gpui_kit::component::input::{Input, InputContent, InputEvent, InputState};
+use gpui_kit::component::input::{InputContent, InputEvent, InputState};
 use gpui_kit::component::tooltip::PopupTriggerTooltip as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -344,7 +344,11 @@ impl Composer {
                     .py(px(8.))
                     .rounded(px(CARD_RADIUS))
                     .bg(theme::surface_raised())
-                    .child(Input::new(&input).appearance(false).bordered(false))
+                    .child(
+                        crate::languagetool::input(&input, cx)
+                            .appearance(false)
+                            .bordered(false),
+                    )
             });
         Some(
             v_flex()

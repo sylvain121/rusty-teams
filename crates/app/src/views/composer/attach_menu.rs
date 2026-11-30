@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use gpui_kit::component::fluent::{
     MENU_ICON_LABEL_GAP, MENU_ITEM_GAP, MENU_ITEM_HEIGHT, MENU_ITEM_PADDING_X, MENU_LIST_PADDING,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::PopupTriggerTooltip as _;
 use gpui_kit::component::{h_flex, v_flex};
@@ -356,10 +356,11 @@ impl Composer {
                 .bg(theme::surface_raised())
                 .child(symbol("search", 16., theme::text_muted()))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&input).appearance(false).bordered(false)),
+                    div().flex_1().min_w_0().child(
+                        crate::languagetool::input(&input, cx)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
                 )
         });
         let (title, listing) = match &self.attach_menu.found {

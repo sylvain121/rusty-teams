@@ -1,5 +1,5 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -143,7 +143,7 @@ impl ManageTeamPage {
             )
     }
 
-    fn search_box(&self) -> Div {
+    fn search_box(&self, cx: &mut App) -> Div {
         h_flex()
             .w(px(SEARCH_WIDTH))
             .max_w_full()
@@ -155,10 +155,11 @@ impl ManageTeamPage {
             .bg(theme::popup())
             .child(icon(IconName::Search, 14., theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.search).appearance(false).bordered(false)),
+                div().flex_1().min_w_0().child(
+                    crate::languagetool::input(&self.search, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
     }
 
@@ -338,7 +339,7 @@ impl Render for ManageTeamPage {
                                     .w_full()
                                     .px(px(8.))
                                     .justify_end()
-                                    .child(self.search_box()),
+                                    .child(self.search_box(cx)),
                             )
                             .children(body),
                     ),

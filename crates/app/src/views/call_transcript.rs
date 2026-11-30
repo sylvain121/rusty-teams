@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -151,9 +151,11 @@ impl Render for TranscriptPanel {
             .border_color(theme::border())
             .child(icon(IconName::Search, 14., theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.search).appearance(false).bordered(false)),
+                div().flex_1().child(
+                    crate::languagetool::input(&self.search, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             );
         let list = div()
             .id("call-transcript-list")

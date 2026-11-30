@@ -5,7 +5,7 @@ use chatsvc::{INVALID_TOPIC_CHARACTER, MAX_TOPIC_LENGTH, TopicProblem, topic_pro
 use gpui_kit::assets::IconName;
 use gpui_kit::base::PopoverState;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -121,7 +121,7 @@ impl Render for GroupNameForm {
                     .text_color(theme::text_soft())
                     .child(FIELD_LABEL),
             )
-            .child(Input::new(&self.input))
+            .child(crate::languagetool::input(&self.input, cx))
             .when_some(problem, |form, problem| {
                 form.child(
                     div()

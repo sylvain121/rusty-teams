@@ -166,7 +166,7 @@ impl Render for GoogleClientForm {
             .child(stacked_field(
                 tr("settings.calendar.google_client_id"),
                 "",
-                Input::new(&self.client_id),
+                crate::languagetool::input(&self.client_id, cx),
             ))
             .child(stacked_field(
                 tr("settings.calendar.google_client_secret"),
