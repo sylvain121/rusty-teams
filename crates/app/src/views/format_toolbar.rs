@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::tooltip::PopupTriggerTooltip as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -631,7 +631,12 @@ fn menu_row(
         .children(overlay.map(|overlay| overlay_below(overlay, MENU_ROW_HEIGHT)))
 }
 
-fn link_editor(field: &Entity<InputState>, refused: bool, on_apply: ApplyHandler) -> Div {
+fn link_editor(
+    field: &Entity<InputState>,
+    refused: bool,
+    on_apply: ApplyHandler,
+    cx: &mut App,
+) -> Div {
     let row = h_flex()
         .gap(px(BUTTON_GAP * 2.))
         .items_center()
@@ -647,7 +652,11 @@ fn link_editor(field: &Entity<InputState>, refused: bool, on_apply: ApplyHandler
                     theme::accent()
                 })
                 .bg(theme::popup_hover())
-                .child(Input::new(field).appearance(false).bordered(false)),
+                .child(
+                    crate::languagetool::input(field, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
         )
         .child(
             div()
@@ -708,7 +717,7 @@ fn arrow(offset: Pixels) -> impl IntoElement {
     .h(px(ARROW_HEIGHT))
 }
 
-pub fn render(placement: Placement, mode: Mode<'_>) -> AnyElement {
+pub fn render(placement: Placement, mode: Mode<'_>, cx: &mut App) -> AnyElement {
     let content = match mode {
         Mode::Bar {
             state,
@@ -719,7 +728,7 @@ pub fn render(placement: Placement, mode: Mode<'_>) -> AnyElement {
             field,
             refused,
             on_apply,
-        } => link_editor(field, refused, on_apply),
+        } => link_editor(field, refused, on_apply, cx),
     };
     deferred(
         anchored()

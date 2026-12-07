@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use std::collections::{HashMap, HashSet};
@@ -719,7 +719,9 @@ impl Render for Switcher {
                             .child(icon(IconName::Search, 14., theme::text_muted()))
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.input).appearance(false).bordered(false),
+                                    crate::languagetool::input(&self.input, cx)
+                                        .appearance(false)
+                                        .bordered(false),
                                 ),
                             ),
                     )

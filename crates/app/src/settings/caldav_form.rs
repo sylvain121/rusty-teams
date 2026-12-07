@@ -90,12 +90,12 @@ impl Render for CalDavForm {
                 .child(stacked_field(
                     tr("settings.calendar.caldav_url"),
                     "",
-                    Input::new(&self.url),
+                    crate::languagetool::input(&self.url, cx),
                 ))
                 .child(stacked_field(
                     tr("settings.calendar.caldav_username"),
                     "",
-                    Input::new(&self.username),
+                    crate::languagetool::input(&self.username, cx),
                 ))
                 .child(stacked_field(
                     tr("settings.calendar.caldav_password"),
@@ -192,12 +192,12 @@ impl Render for IcsForm {
                 .child(stacked_field(
                     tr("settings.calendar.ics_url"),
                     "",
-                    Input::new(&self.url),
+                    crate::languagetool::input(&self.url, cx),
                 ))
                 .child(stacked_field(
                     tr("settings.calendar.ics_name"),
                     "",
-                    Input::new(&self.name),
+                    crate::languagetool::input(&self.name, cx),
                 ))
                 .child(control_row(
                     tr("settings.calendar.ics_title"),

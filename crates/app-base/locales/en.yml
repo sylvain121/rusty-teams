@@ -204,6 +204,8 @@ settings:
     external_browser_system: System default
     up_arrow: Up arrow key behaviour in compose box
     up_arrow_detail: Choose what happens when you press Up arrow at the beginning of the compose box.
+    languagetool: Grammar and spelling suggestions
+    languagetool_detail: "Checks text you type with the public LanguageTool service. What you type is sent to api.languagetoolplus.com; passwords, tokens and API keys are never sent."
     translation_not_loaded: Translation settings not loaded yet
     translation_title: Translation
     translate_into: Translate messages into this language
@@ -807,3 +809,9 @@ regional:
     pl: Poland
     se: Sweden
     us: United States
+
+languagetool:
+  cut: Cut
+  copy: Copy
+  paste: Paste
+  select_all: Select All

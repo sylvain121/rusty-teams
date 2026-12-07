@@ -77,12 +77,12 @@ fn labeled(label: &str, field: impl IntoElement) -> Div {
 }
 
 impl Render for JoinForm {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .gap(px(FIELD_GAP))
             .child(labeled(
                 &tr("calls.join_dialog.meeting_id"),
-                Input::new(&self.meeting_id),
+                crate::languagetool::input(&self.meeting_id, cx),
             ))
             .child(labeled(
                 &tr("calls.join_dialog.passcode"),

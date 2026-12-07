@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -255,7 +255,11 @@ impl ConversationView {
                 .py(px(10.))
                 .rounded(px(INPUT_RADIUS))
                 .bg(theme::surface_raised())
-                .child(Input::new(input).appearance(false).bordered(false))
+                .child(
+                    crate::languagetool::input(input, cx)
+                        .appearance(false)
+                        .bordered(false),
+                )
         });
         let working = working_message(&name);
         let content = if self.copilot.turns.is_empty() {

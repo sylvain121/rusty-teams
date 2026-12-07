@@ -285,6 +285,7 @@ impl ConversationView {
                         download_states: self.library_download_states(),
                     },
                     &run,
+                    cx,
                 )
             }
             SharedScope::Messages => render_messages(

@@ -5,7 +5,7 @@ use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEvent, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -498,7 +498,7 @@ impl StartDialog {
             })
     }
 
-    fn field(&self, window: &Window, cx: &App) -> Div {
+    fn field(&self, window: &Window, cx: &mut App) -> Div {
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
         v_flex()
             .w_full()
@@ -527,7 +527,11 @@ impl StartDialog {
                     } else {
                         theme::surface_raised()
                     })
-                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                    .child(
+                        crate::languagetool::textarea(&self.input, cx)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
             )
     }
 

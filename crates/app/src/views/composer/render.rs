@@ -414,7 +414,7 @@ impl Render for Composer {
         let post_header = self.render_post_header(cx);
         let composer = cx.weak_entity();
         let tokens_composer = composer.clone();
-        let input = Textarea::new(&self.input)
+        let input = crate::languagetool::textarea(&self.input, cx)
             .line_box_height(px(COMPOSER_BUTTON_SIZE))
             .appearance(false)
             .bordered(false)
@@ -445,8 +445,8 @@ impl Render for Composer {
                     let width = context.available_width();
                     let selected = context.is_selected();
                     if let Some(table) = tokens_composer
-                        .read_with(cx, |this, _| {
-                            this.render_table_token(&token_id, width, selected)
+                        .update(cx, |this, cx| {
+                            this.render_table_token(&token_id, width, selected, cx)
                         })
                         .ok()
                         .flatten()

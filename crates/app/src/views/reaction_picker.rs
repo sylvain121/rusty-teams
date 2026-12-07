@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui_kit::base::PopoverState;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -361,7 +361,11 @@ impl Render for ReactionPicker {
                             .items_center()
                             .rounded(px(8.))
                             .bg(theme::popup_hover())
-                            .child(Input::new(&self.input).appearance(false).bordered(false)),
+                            .child(
+                                crate::languagetool::input(&self.input, cx)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                     )
                     .children(self.customize_button(cx)),
             )

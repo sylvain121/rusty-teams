@@ -3,7 +3,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -302,9 +302,11 @@ impl ForwardDialog {
             None => field
                 .child(icon(IconName::Search, 14., theme::text_muted()))
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.search).appearance(false).bordered(false)),
+                    div().flex_1().child(
+                        crate::languagetool::input(&self.search, cx)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
                 )
                 .into_any_element(),
         }
@@ -513,7 +515,7 @@ impl Render for ForwardDialog {
                     .child(self.target_field(cx))
                     .child(self.list(cx))
                     .child(self.preview())
-                    .child(Input::new(&self.comment))
+                    .child(crate::languagetool::input(&self.comment, cx))
                     .children(self.error.clone().map(|error| {
                         div()
                             .text_size(px(12.))

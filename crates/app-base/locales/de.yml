@@ -204,6 +204,8 @@ settings:
     external_browser_system: Systemstandard
     up_arrow: Verhalten der Aufwärtspfeil-Taste im Eingabefeld
     up_arrow_detail: "Legen Sie fest, was passiert, wenn Sie am Anfang des Eingabefelds die Aufwärtspfeil-Taste drücken."
+    languagetool: Grammatik- und Rechtschreibvorschläge
+    languagetool_detail: "Prüft eingegebenen Text mit dem öffentlichen LanguageTool-Dienst. Der Text wird an api.languagetoolplus.com gesendet; Passwörter, Tokens und API-Schlüssel werden nie gesendet."
     translation_not_loaded: Übersetzungseinstellungen noch nicht geladen
     translation_title: Übersetzung
     translate_into: Nachrichten in diese Sprache übersetzen
@@ -807,3 +809,9 @@ regional:
     pl: Polen
     se: Schweden
     us: Vereinigte Staaten
+
+languagetool:
+  cut: Ausschneiden
+  copy: Kopieren
+  paste: Einfügen
+  select_all: Alles auswählen

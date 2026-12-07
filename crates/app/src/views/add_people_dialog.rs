@@ -1,7 +1,7 @@
 use chatsvc::{HistoryShare, MAX_HISTORY_DAYS};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -198,7 +198,7 @@ impl AddPeopleForm {
                         div()
                             .w(px(DAYS_FIELD_WIDTH))
                             .flex_none()
-                            .child(Input::new(&self.days)),
+                            .child(crate::languagetool::input(&self.days, cx)),
                     ),
             )
             .child(option(

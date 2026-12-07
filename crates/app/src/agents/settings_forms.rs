@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use agents::{AgentBackend, Environment, OutputFormat};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, h_flex, input::Textarea, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -486,7 +486,7 @@ impl AgentsSettings {
                 field(
                     "Prompt",
                     boxed(
-                        Textarea::new(&form_state.prompt)
+                        crate::languagetool::textarea(&form_state.prompt, cx)
                             .appearance(false)
                             .bordered(false),
                         prompt_problem.is_some(),

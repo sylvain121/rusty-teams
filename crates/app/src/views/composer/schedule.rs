@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local, Utc};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -445,7 +445,7 @@ impl Composer {
                             .border_color(theme::accent())
                             .bg(theme::popup_hover())
                             .child(
-                                Input::new(&custom.time_field)
+                                crate::languagetool::input(&custom.time_field, cx)
                                     .appearance(false)
                                     .bordered(false),
                             ),

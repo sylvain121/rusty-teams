@@ -287,6 +287,7 @@ dependencies = [
  "chrono",
  "directories",
  "embed-resource",
+ "futures-util",
  "gpui-kit",
  "gpui-pre-reqwest-client",
  "graph",
@@ -302,6 +303,7 @@ dependencies = [
  "teams-core",
  "tempfile",
  "tokio",
+ "url",
  "uuid",
  "webview",
 ]

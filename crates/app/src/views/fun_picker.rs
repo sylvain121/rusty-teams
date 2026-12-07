@@ -6,7 +6,7 @@ use gpui_kit::base::PopoverState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -413,7 +413,7 @@ impl FunPicker {
             .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
     }
 
-    fn search_field(&self) -> Div {
+    fn search_field(&self, cx: &mut App) -> Div {
         div()
             .h(px(32.))
             .px(px(8.))
@@ -422,7 +422,11 @@ impl FunPicker {
             .items_center()
             .rounded(px(8.))
             .bg(theme::popup_hover())
-            .child(Input::new(&self.input).appearance(false).bordered(false))
+            .child(
+                crate::languagetool::input(&self.input, cx)
+                    .appearance(false)
+                    .bordered(false),
+            )
     }
 
     fn message(text: String) -> Div {
@@ -745,7 +749,7 @@ impl Render for FunPicker {
             .gap(px(8.))
             .p(px(PADDING))
             .child(h_flex().flex_none().gap(px(2.)).children(tabs))
-            .child(self.search_field())
+            .child(self.search_field(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_tone_menu(cx))
             .when(self.tab == Tab::Gif, |picker| {

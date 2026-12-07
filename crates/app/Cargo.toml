@@ -28,6 +28,7 @@ calling.workspace = true
 chatsvc.workspace = true
 chrono.workspace = true
 directories.workspace = true
+futures-util = { workspace = true, features = ["io"] }
 gpui-kit.workspace = true
 regex.workspace = true
 reqwest_client.workspace = true
@@ -37,6 +38,7 @@ mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
+url.workspace = true
 store.workspace = true
 teams-core.workspace = true
 tokio.workspace = true

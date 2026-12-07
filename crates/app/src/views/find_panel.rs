@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{Local, NaiveDate};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
@@ -284,7 +284,7 @@ impl FindPanel {
             )
     }
 
-    fn search_row(&self) -> impl IntoElement {
+    fn search_row(&self, cx: &mut App) -> impl IntoElement {
         h_flex()
             .debug_selector(|| FIND_INPUT_TAG.into())
             .mx(px(SIDE_INSET))
@@ -297,10 +297,11 @@ impl FindPanel {
             .bg(theme::surface_raised())
             .child(icon(IconName::Search, 14., theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.input).appearance(false).bordered(false)),
+                div().flex_1().min_w_0().child(
+                    crate::languagetool::input(&self.input, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
     }
 
@@ -563,7 +564,7 @@ impl Render for FindPanel {
                     .min_w_0()
                     .h_full()
                     .child(self.header(cx))
-                    .child(self.search_row())
+                    .child(self.search_row(cx))
                     .child(self.chips(cx))
                     .child(self.results(cx)),
             )

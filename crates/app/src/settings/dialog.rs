@@ -1,6 +1,6 @@
 use app_ui_kit::settings_controls::PAGE_PADDING;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -188,7 +188,7 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    fn search_input(&self) -> AnyElement {
+    fn search_input(&self, cx: &mut App) -> AnyElement {
         h_flex()
             .h(px(SEARCH_HEIGHT))
             .w_full()
@@ -199,10 +199,11 @@ impl SettingsDialog {
             .bg(theme::popup())
             .child(icon(IconName::Search, 14., theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.search).appearance(false).bordered(false)),
+                div().flex_1().min_w_0().child(
+                    crate::languagetool::input(&self.search, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
             .into_any_element()
     }
@@ -307,7 +308,7 @@ impl Render for SettingsDialog {
                 padding_y: metrics.padding,
             },
             NavSearch {
-                input: self.search_input(),
+                input: self.search_input(cx),
                 query: &query,
             },
             move |section, window, cx| {

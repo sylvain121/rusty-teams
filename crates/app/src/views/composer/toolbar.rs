@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::*;
 
 use super::COMPOSER_BUTTON_INSET;
@@ -439,11 +441,15 @@ impl Composer {
                             .ok();
                     }),
                 },
+                cx,
             ),
             None => {
                 let state_of = |button| ButtonState::enabled(self.format_state(button, &range));
-                let mut overlay = |button| match button {
-                    FormatButton::FontSize => self.render_format_popup(FormatPopup::FontSize, cx),
+                let font_size_popup = Rc::new(RefCell::new(
+                    self.render_format_popup(FormatPopup::FontSize, cx),
+                ));
+                let mut overlay = move |button| match button {
+                    FormatButton::FontSize => font_size_popup.borrow_mut().take(),
                     _ => None,
                 };
                 format_toolbar::render(
@@ -457,6 +463,7 @@ impl Composer {
                         }),
                         overlay: &mut overlay,
                     },
+                    cx,
                 )
             }
         };

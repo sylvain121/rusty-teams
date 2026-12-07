@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -167,10 +167,11 @@ impl SidebarView {
             }))
             .child(icon(IconName::Funnel, 14., theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(input).appearance(false).bordered(false)),
+                div().flex_1().min_w_0().child(
+                    crate::languagetool::input(input, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
             .when(has_text, |row| {
                 row.child(

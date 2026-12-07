@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     h_flex,
-    input::{Backspace, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    input::{Backspace, Enter, InputEvent, InputState, MoveDown, MoveUp},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -722,10 +722,11 @@ impl NewChatDraft {
             )
             .children(chips)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(160.))
-                    .child(Input::new(&self.query).appearance(false).bordered(false)),
+                div().flex_1().min_w(px(160.)).child(
+                    crate::languagetool::input(&self.query, cx)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
             .children(if self.form_field {
                 None
@@ -734,7 +735,7 @@ impl NewChatDraft {
             })
     }
 
-    fn render_name_row(&self, window: &Window, cx: &App) -> Option<impl IntoElement> {
+    fn render_name_row(&self, window: &Window, cx: &mut App) -> Option<impl IntoElement> {
         if self.chips.len() < 2 || self.form_field {
             return None;
         }
@@ -769,9 +770,11 @@ impl NewChatDraft {
                             transparent_black()
                         })
                         .child(
-                            div()
-                                .w_full()
-                                .child(Input::new(&self.name).appearance(false).bordered(false)),
+                            div().w_full().child(
+                                crate::languagetool::input(&self.name, cx)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                         ),
                 ),
         )
