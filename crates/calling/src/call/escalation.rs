@@ -23,9 +23,92 @@ pub(super) fn video_possible(remote_set: bool, layout: Layout, path: MediaPath) 
     remote_set && !(layout == Layout::OneToOne && path == MediaPath::Mixer)
 }
 
+/// Whether a system-picker share has to wait for a conference upgrade before
+/// the picker opens. A direct 1:1 call never does: its fresh share line gets a
+/// direction only once the far side answers the same-peer offer that
+/// `StartShare` sends after the pick.
+pub(super) fn portal_share_needs_upgrade(
+    direct: bool,
+    sharing: bool,
+    possible: bool,
+    share_sending: bool,
+) -> bool {
+    !direct && !sharing && (!possible || !share_sending)
+}
+
+/// A queued share starts only once no peer escalation and no same-peer change
+/// runs; starting it earlier hits "change running" and loses the source.
+pub(super) fn share_may_start(
+    pending: bool,
+    next_is_some: bool,
+    change_running: bool,
+    possible: bool,
+) -> bool {
+    camera_may_start(pending, next_is_some || change_running, possible)
+}
+
+/// A second share click while a pick waits in the share queue would reopen
+/// the picker and drop the capture that the queue is about to start, so it is
+/// refused. A bound pick without a queue entry is orphaned (an escalation or
+/// a failed start dropped its entry) and must not block: a new click reopens
+/// the picker, and `open_portal` drops the old capture. An open picker without
+/// a pick is reopened the same way.
+pub(super) fn portal_share_busy(share_pending: bool, _pick_waiting: bool) -> bool {
+    share_pending
+}
+
 /// Re-queuing while `next` is set spins the call task (defer -> pending -> defer...).
 pub(super) fn camera_may_start(pending: bool, next_is_some: bool, possible: bool) -> bool {
     pending && !next_is_some && possible
+}
+
+/// A queued camera start holds only while its preview runs. When the button went off
+/// (preview failed or stopped), nothing may start later.
+pub(super) fn queued_camera_holds(pending: bool, previewing: bool) -> bool {
+    pending && previewing
+}
+
+/// A camera turned on before media is connected, or while a peer escalation runs,
+/// waits in `start_camera_pending` like a video call's start camera.
+pub(super) fn camera_waits(on: bool, remote_set: bool, next_is_some: bool) -> bool {
+    on && (!remote_set || next_is_some)
+}
+
+/// What `start_camera_pending` holds after a camera toggle. `waits` is `camera_waits`,
+/// `capture_ready` says the camera already previews or sends. Off always clears it.
+pub(super) fn camera_pending_after(on: bool, waits: bool, capture_ready: bool) -> bool {
+    on && waits && capture_ready
+}
+
+/// What the camera button shows after a toggle that waits for media: what the capture does.
+/// `None` when the toggle does not wait and the camera line branches set the button.
+pub(super) fn waiting_camera_button(waits: bool, capture_ready: bool) -> Option<bool> {
+    waits.then_some(capture_ready)
+}
+
+/// Starts the local preview for a camera that waits for media. Returns whether the camera
+/// shows a picture; only then may the start wait.
+pub(super) fn preview_waiting_camera(
+    local_video: &mut LocalVideo,
+    choice: &DeviceChoice,
+    control: &CallControl,
+) -> bool {
+    if local_video.camera_on() || local_video.camera_previewing() {
+        return true;
+    }
+    if !local_video.is_available() {
+        return false;
+    }
+    match local_video.preview_camera(choice) {
+        Ok(()) => true,
+        Err(error) => {
+            control.send(CallUpdate::Notice(notice_with_detail(
+                CAMERA_START_NOTICE,
+                error,
+            )));
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,6 +227,7 @@ pub(super) async fn answer_on_new_peer(
         None,
         true,
         true,
+        false,
     )
     .await?;
     Ok((session, answered))
@@ -298,7 +382,7 @@ pub(super) fn tell_bound_share(
     request_id: &mut u32,
     timeline: &Timeline,
 ) {
-    if !local_video.sharing() {
+    if !local_video.share_live() {
         return;
     }
     let mid = local_video
@@ -353,12 +437,10 @@ pub(super) const SHARE_THUMBNAIL_WIDTH: u32 = 320;
 pub(super) const SHARE_THUMBNAIL_HEIGHT: u32 = 180;
 
 pub(super) fn announce_share(control: &CallControl, source: &ShareSource) {
-    control.send(CallUpdate::ShareKind(Some(source.kind)));
-    control.send(CallUpdate::LocalShare(Some(source.label())));
+    control.send(CallUpdate::LocalShare(Some(source.clone())));
 }
 
 pub(super) fn clear_share(control: &CallControl) {
-    control.send(CallUpdate::ShareKind(None));
     control.send(CallUpdate::LocalShare(None));
 }
 
@@ -471,11 +553,18 @@ pub(super) fn attach_share_line(
     peer: &PeerConnection,
     factory: &PeerConnectionFactory,
     local_video: &mut LocalVideo,
+    plan: &OfferPlan,
     camera_mid: Option<&str>,
 ) -> Result<()> {
     let camera = camera_mid.and_then(|mid| peer_transceiver(peer, mid));
     if !local_video.has_lines() && camera.is_none() {
         return Err(Error::Webrtc("no video line negotiated".into()));
+    }
+    let local_camera_mid = local_video.camera_mid();
+    if let Some(share) =
+        reusable_presentation_line(peer, plan, camera_mid, local_camera_mid.as_deref())
+    {
+        return local_video.add_share_line(share, camera);
     }
     let share = add_share_line(peer, factory)?;
     local_video
@@ -483,6 +572,42 @@ pub(super) fn attach_share_line(
         .inspect_err(|_| {
             let _ = share.stop();
         })
+}
+
+fn reusable_presentation_line(
+    peer: &PeerConnection,
+    plan: &OfferPlan,
+    direct_camera_mid: Option<&str>,
+    local_camera_mid: Option<&str>,
+) -> Option<RtpTransceiver> {
+    let [mid] = plan.screen_share_mids.as_slice() else {
+        return None;
+    };
+    if direct_camera_mid == Some(mid.as_str())
+        || local_camera_mid == Some(mid.as_str())
+        || plan
+            .fold_groups
+            .iter()
+            .any(|group| group.iter().any(|folded| folded == mid))
+    {
+        return None;
+    }
+    let remote_description = peer.current_remote_description()?;
+    let remote = crate::sdp::parse(&remote_description.to_string()).ok()?;
+    if !remote.media.iter().any(|media| {
+        media.kind == "video"
+            && media.mid() == Some(mid.as_str())
+            && media.port != "0"
+            && media.direction() == Some("inactive")
+    }) {
+        return None;
+    }
+    let transceiver = peer_transceiver(peer, mid)?;
+    (matches!(
+        transceiver.direction(),
+        RtpTransceiverDirection::Inactive | RtpTransceiverDirection::RecvOnly
+    ) && transceiver.current_direction() == Some(RtpTransceiverDirection::Inactive))
+    .then_some(transceiver)
 }
 
 pub(super) fn start_camera_line(
@@ -553,7 +678,15 @@ pub(super) fn drop_local_media(local_video: &mut LocalVideo, control: &CallContr
         local_video.stop_share();
         clear_share(control);
     }
-    if local_video.camera_on() {
+    if local_video.camera_on() || local_video.camera_previewing() {
+        local_video.stop_camera();
+        control.send(CallUpdate::Camera(false));
+    }
+}
+
+/// A queued camera start that the loop refuses must not leave the preview and the camera light on.
+pub(super) fn drop_camera_preview(local_video: &mut LocalVideo, control: &CallControl) {
+    if local_video.camera_previewing() {
         local_video.stop_camera();
         control.send(CallUpdate::Camera(false));
     }
@@ -574,7 +707,7 @@ pub(super) fn undo_change(change: Change, local_video: &mut LocalVideo, control:
                 "",
             )));
         }
-        Change::Share(false) => {}
+        Change::Share(false) | Change::IceRestart => {}
         Change::Hold(_) => control.send(CallUpdate::Notice(HOLD_CHANGE_FAILED_NOTICE.into())),
     }
 }

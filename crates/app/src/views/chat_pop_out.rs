@@ -4,7 +4,8 @@ use app_ui_kit::layout::ISLAND_GAP;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
-use super::conversation::ConversationView;
+use super::conversation::{ConversationView, hosted_conversation};
+use super::image_viewer_host::ImageViewerHost;
 use super::shell::AppShell;
 use crate::app_state::{AppState, Selection, selection_title};
 use crate::theme;
@@ -24,6 +25,8 @@ impl Global for ChatPopOuts {}
 
 pub struct ChatPopOutView {
     conversation: Entity<ConversationView>,
+    image_viewer: Entity<ImageViewerHost>,
+    focus: FocusHandle,
 }
 
 impl ChatPopOutView {
@@ -39,19 +42,31 @@ impl ChatPopOutView {
             true
         });
         let selection = Selection::Chat(chat_id);
+        let viewer_app = app.clone();
         let conversation = cx.new(|cx| ConversationView::popped_out(app, selection, window, cx));
-        ChatPopOutView { conversation }
+        // after the viewer closes, focus comes back here so keys keep working
+        let focus = cx.focus_handle();
+        let viewer_focus = Some(focus.clone());
+        let image_viewer = cx.new(|cx| ImageViewerHost::new(viewer_app, viewer_focus, window, cx));
+        ChatPopOutView {
+            conversation,
+            image_viewer,
+            focus,
+        }
     }
 }
 
 impl Render for ChatPopOutView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("chat-pop-out")
+            .track_focus(&self.focus)
+            .relative()
             .size_full()
             .p(px(ISLAND_GAP))
             .bg(theme::background())
-            .child(self.conversation.clone())
+            .child(hosted_conversation(self.conversation.clone(), cx))
+            .child(self.image_viewer.clone())
     }
 }
 

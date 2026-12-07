@@ -110,6 +110,10 @@ pub enum AppEvent {
     },
     /// A new message in an org that is not open in this window.
     OrgMessage(crate::org_watch::OrgMessage),
+    /// User-visible state changed and no more specific event applies.
+    /// Prefer [`AppState::changed`]. Plain `notify` stays for presence, typing,
+    /// and call timers/chrome (call windows still observe those).
+    Refresh,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -142,6 +146,10 @@ pub struct AppState {
     pub orgs: app_base::orgs::Orgs,
     /// Chats with new messages per org that is not open, for the account menu badge.
     pub org_unread: HashMap<String, HashSet<String>>,
+    /// Tenant id of the guest org this start left because Microsoft refused its sign-in; told once online.
+    pub refused_org: Option<String>,
+    /// A failed org restart is told once; the refused guest org asks for it again on every retry.
+    pub(crate) org_restart_failure_shown: bool,
     pub pending_jump: Option<(String, String)>,
     pub cards: CardState,
     pub task_dialog: Option<TaskDialogState>,
@@ -180,7 +188,8 @@ pub struct AppState {
     pub post_follows: crate::post_follow::PostFollows,
     pub forward_request: Option<ForwardSource>,
     pub forward_selection: Option<ForwardSelection>,
-    pub image_viewer_request: Option<ViewerRequest>,
+    // the window that asked, so the viewer opens there and not behind a call window
+    pub image_viewer_request: Option<(WindowId, ViewerRequest)>,
     pub own_status: PresenceStatus,
     pub notifications_paused_until: Option<chrono::DateTime<chrono::Utc>>,
     pub own_email: String,
@@ -204,10 +213,12 @@ pub struct AppState {
     pub markdown_mode: bool,
     pub actions_on_right_click: bool,
     pub demo_chat_desktop: HashMap<String, teams_core::DesktopNotifications>,
-    pub own_tenant: Option<String>,
     pub call_share_motion: bool,
     pub call_share_standout: bool,
     pub call_report_enabled: bool,
+    pub call_report_dir: std::path::PathBuf,
+    /// Call reports a quit may still have to write.
+    pub(crate) call_reports: Vec<crate::call::report::PendingReport>,
     pub call_view: crate::call::ViewSettings,
     pub call_background: crate::call::BackgroundPick,
     pub call_camera: calling::DeviceChoice,
@@ -288,6 +299,15 @@ pub fn selection_title(sidebar: &Sidebar, selection: &Selection) -> String {
 }
 
 impl AppState {
+    /// Emit [`AppEvent::Refresh`] and notify observers.
+    ///
+    /// Use for state changes that filtered views (chat, list, shell, …) must see.
+    /// Keep plain `cx.notify()` for presence, typing, and call timers/chrome.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Refresh);
+        cx.notify();
+    }
+
     pub fn new(store: Arc<Store>, mode: Mode) -> Self {
         let sidebar = store.sidebar().unwrap_or_default();
         let speed_dial = crate::call::speed_dial::load(&store);
@@ -323,6 +343,8 @@ impl AppState {
             start_on_channels: false,
             orgs: app_base::orgs::Orgs::default(),
             org_unread: HashMap::new(),
+            refused_org: None,
+            org_restart_failure_shown: false,
             pending_jump: None,
             cards: CardState::default(),
             task_dialog: None,
@@ -383,10 +405,11 @@ impl AppState {
             markdown_mode,
             actions_on_right_click,
             demo_chat_desktop: HashMap::new(),
-            own_tenant: None,
             call_share_motion: false,
             call_share_standout: false,
             call_report_enabled: true,
+            call_report_dir: crate::call::actions::default_report_directory(),
+            call_reports: Vec::new(),
             call_view: crate::call::ViewSettings::default(),
             call_background: crate::call::BackgroundPick::None,
             call_camera: calling::DeviceChoice::SystemDefault,
@@ -592,17 +615,20 @@ impl AppState {
         let Some(engine_or_demo) = self.chat_action_engine(cx) else {
             return;
         };
-        let previous = self.directory.section_settings;
-        let mut updated = previous;
+        let mut updated = self.directory.section_settings;
         updated.set(section, enabled);
         self.apply_section_settings(updated, cx);
         let Some(engine) = engine_or_demo else {
+            let _ = teams_core::store_section_settings(&self.store, &updated);
             return;
         };
         self.run_chat_action(
             "Chat list setting",
             async move { engine.set_section_enabled(section, enabled).await },
-            move |state, cx| state.apply_section_settings(previous, cx),
+            |state, cx| {
+                let stored = teams_core::stored_section_settings(&state.store);
+                state.apply_section_settings(stored, cx);
+            },
             |_, _| {},
             cx,
         );
@@ -630,12 +656,11 @@ impl AppState {
 
     fn apply_section_settings(&mut self, settings: ChatSectionSettings, cx: &mut Context<Self>) {
         self.directory.section_settings = settings;
-        let _ = teams_core::store_section_settings(&self.store, &settings);
         cx.emit(AppEvent::Sidebar);
         cx.notify();
     }
 
-    fn reload_directory_without_unread(&mut self) {
+    fn reload_directory_without_unread(&mut self) -> bool {
         self.directory.me = data::me(&self.store);
         self.own_email = self
             .store
@@ -669,7 +694,9 @@ impl AppState {
                 .collect();
         }
         self.resolve_pending_avatars(&[]);
-        self.sync_presence();
+        let changed = self.sync_presence();
+        self.directory.save_presence(&self.store, &changed);
+        !changed.is_empty()
     }
 
     pub fn reload_directory(&mut self) {
@@ -677,6 +704,70 @@ impl AppState {
         let unread = crate::sidebar_load::unread_of(self.engine.as_deref(), &self.sidebar.chats);
         self.directory.unread_counts = unread.counts;
         self.directory.unread_importance = unread.importance;
+    }
+
+    /// Photos for people known only by email address, such as a calendar event's organizer and
+    /// attendees: looks each address up in the directory, then asks for the photos found. Large
+    /// meetings are looked up a few addresses at a time, each group shown as soon as it is back.
+    pub fn request_address_avatars(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
+        let wanted = self.directory.addresses_to_resolve(addresses);
+        if wanted.is_empty() {
+            return;
+        }
+        if self.mode.demo {
+            let found = wanted
+                .into_iter()
+                .map(|address| {
+                    let user_id = crate::demo::user_id_for_address(&address).map(str::to_owned);
+                    (address, user_id)
+                })
+                .collect();
+            self.apply_address_ids(found, cx);
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            // Not signed in yet: asked for again once the card is shown with an engine.
+            for address in &wanted {
+                self.directory.address_ids.remove(address);
+            }
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            for group in wanted.chunks(ADDRESS_LOOKUP_GROUP) {
+                let group = group.to_vec();
+                let lookup =
+                    app_base::runtime::spawn(lookup_addresses(engine.clone(), group.clone()));
+                // A dropped task counts as a failed lookup of its whole group.
+                let found = lookup
+                    .await
+                    .unwrap_or_else(|_| group.into_iter().map(|address| (address, None)).collect());
+                let applied = this.update(cx, |state, cx| state.apply_address_ids(found, cx));
+                if applied.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Stores what the lookups found; an address with no user id is asked for again later.
+    fn apply_address_ids(&mut self, found: Vec<(String, Option<String>)>, cx: &mut Context<Self>) {
+        let mut user_ids = Vec::new();
+        for (address, user_id) in found {
+            let lookup = match user_id {
+                Some(user_id) => {
+                    user_ids.push(user_id.clone());
+                    data::AddressLookup::Found(user_id)
+                }
+                None => data::AddressLookup::Missing(std::time::Instant::now()),
+            };
+            self.directory.address_ids.insert(address, lookup);
+        }
+        if !user_ids.is_empty() {
+            self.request_avatars(user_ids, cx);
+            cx.emit(AppEvent::Directory);
+            cx.notify();
+        }
     }
 
     pub fn request_avatars(&mut self, user_ids: Vec<String>, cx: &mut Context<Self>) {
@@ -713,6 +804,9 @@ impl AppState {
 
     pub fn request_images(&mut self, images: Vec<ImageRef>, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
+            if self.mode.demo {
+                self.request_demo_emoticons(images, cx);
+            }
             return;
         };
         let wanted = self
@@ -746,7 +840,7 @@ impl AppState {
                             log::warn!("image from {host} not loaded: {failure}");
                             this.update(cx, |state, cx| {
                                 state.directory.mark_image_failed(&image.url);
-                                cx.notify();
+                                state.changed(cx);
                             })
                             .ok();
                         }
@@ -758,6 +852,33 @@ impl AppState {
         if changed {
             cx.emit(AppEvent::Images(wanted));
             cx.notify();
+        }
+    }
+
+    /// The demo has no account to fetch images with; Teams emoticon images are public, so the demo
+    /// downloads those itself, as the jumbo emoji do, and shows emoji in text as Teams does.
+    fn request_demo_emoticons(&mut self, images: Vec<ImageRef>, cx: &mut Context<Self>) {
+        let wanted = self.directory.images_to_request(
+            images
+                .into_iter()
+                .map(|image| image.url)
+                .filter(|url| url.starts_with(chatsvc::teams_cdn::EMOTICON_BASE_URL)),
+        );
+        for url in wanted {
+            let download = app_base::runtime::spawn(data::download_demo_emoticon(url.clone()));
+            cx.spawn(async move |this, cx| {
+                let path = download.await.ok().flatten();
+                this.update(cx, |state, cx| {
+                    match path {
+                        Some(path) => state.directory.set_image(&url, &path),
+                        None => state.directory.mark_image_failed(&url),
+                    }
+                    cx.emit(AppEvent::Images(vec![url]));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
@@ -835,12 +956,14 @@ impl AppState {
             drop(data::watch_presence(&engine, wanted.clone()));
             let done = data::refresh_presence(&engine, wanted.clone());
             self.on_done(done, cx, move |state, cx| {
-                state.sync_presence();
+                let changed = state.sync_presence();
                 state.announce_followed_changes(cx);
-                state.directory.save_presence(&state.store, &wanted);
-                state.directory.settle_presence(&wanted);
-                cx.emit(AppEvent::Directory);
-                cx.notify();
+                state.directory.save_presence(&state.store, &changed);
+                let loading_cleared = state.directory.settle_presence(&wanted);
+                if loading_cleared || !changed.is_empty() {
+                    cx.emit(AppEvent::Directory);
+                    cx.notify();
+                }
             });
         }
     }
@@ -1169,23 +1292,35 @@ impl AppState {
         self.sidebar = loaded.sidebar;
         self.apply_bot_titles();
         self.calls_list.invalidate();
+        let mut presence_changed = false;
         if !self.mode.demo {
-            self.reload_directory_without_unread();
+            presence_changed = self.reload_directory_without_unread();
             self.directory.unread_counts = loaded.unread.counts;
             self.directory.unread_importance = loaded.unread.importance;
             self.load_own_time_zone(cx);
         }
         cx.emit(AppEvent::Sidebar);
+        if presence_changed {
+            cx.emit(AppEvent::Directory);
+        }
         cx.notify();
     }
 
     pub fn apply(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
         match event {
             BackendEvent::Connection(connection) => {
-                if connection != self.connection {
-                    app_base::diagnostics::record(format!("connection: {connection:?}"));
+                if connection == self.connection {
+                    return;
                 }
+                app_base::diagnostics::record(format!("connection: {connection:?}"));
                 self.connection = connection;
+                // Kept until the org list can name the org.
+                if self.connection == ConnectionState::Online
+                    && let Some(tenant_id) = self.refused_org.clone()
+                    && self.announce_refused_org(&tenant_id, cx)
+                {
+                    self.refused_org = None;
+                }
                 self.refresh_connection_banner(cx);
                 cx.emit(AppEvent::Status);
             }
@@ -1286,13 +1421,22 @@ impl AppState {
             }
             BackendEvent::Typing(event) => self.apply_typing(event, cx),
             BackendEvent::Live(live) => {
+                if self.live == live {
+                    return;
+                }
                 self.live = live;
                 self.refresh_connection_banner(cx);
                 cx.emit(AppEvent::Status);
             }
             BackendEvent::Orgs(list) => {
-                self.take_org_list(list);
-                cx.notify();
+                if !self.take_org_list(list) {
+                    return;
+                }
+                self.apply_recording_rights();
+                cx.emit(AppEvent::Status);
+            }
+            BackendEvent::GuestOrgRefused(tenant_id) => {
+                self.leave_refused_guest_org(&tenant_id, cx)
             }
             BackendEvent::OrgMessage(message) => {
                 self.org_unread
@@ -1303,6 +1447,9 @@ impl AppState {
                 cx.notify();
             }
             BackendEvent::Favorites(ids) => {
+                if self.favorite_ids == ids {
+                    return;
+                }
                 self.favorite_ids = ids;
                 if !self.mode.demo {
                     self.reload_directory();
@@ -1310,10 +1457,12 @@ impl AppState {
                 cx.emit(AppEvent::Sidebar);
             }
             BackendEvent::Synced(time) => {
-                if self.last_sync.is_none() {
-                    self.refresh_saved(cx);
-                }
+                let first = self.last_sync.is_none();
                 self.last_sync = Some(time);
+                if !first {
+                    return;
+                }
+                self.refresh_saved(cx);
                 cx.emit(AppEvent::Status);
             }
         }
@@ -1333,7 +1482,10 @@ mod tests {
     };
     use teams_core::CoreEvent;
 
-    use super::{AppState, Mode, Selection, chat_title, selection_for, selection_title};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use super::{AppEvent, AppState, Mode, Selection, chat_title, selection_for, selection_title};
     use crate::backend::BackendEvent;
     use crate::data::Person;
     use store::Sidebar;
@@ -1414,6 +1566,88 @@ mod tests {
             active,
             received_at: Utc::now(),
         })
+    }
+
+    struct NoBrowser;
+
+    impl session::Transport for NoBrowser {
+        fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open(
+            &self,
+            _: session::App,
+            _: bool,
+        ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn wake(&self, _: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn diagnose(&self) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+            Box::pin(async { Ok(session::Diagnosis::default()) })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_reload_that_picks_up_presence_repaints_the_chat(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let session = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(session::Session::with_transport(
+                Arc::new(NoBrowser),
+                session::SessionConfig::default(),
+            ))
+            .unwrap();
+        let engine = Arc::new(teams_core::SyncEngine::new(
+            graph::Graph::new(session),
+            store.clone(),
+        ));
+        engine.apply_presence(&[chatsvc::PresenceUpdate {
+            user_id: "alice".into(),
+            availability: "Available".into(),
+            activity: None,
+        }]);
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(store.clone(), Mode::default());
+                state.engine = Some(engine);
+                state
+                    .directory
+                    .mark_presence_requested(&["alice".to_owned()], Instant::now());
+                state
+            })
+        });
+        let directory_events = Arc::new(AtomicUsize::new(0));
+        let counter = directory_events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&app, move |_, event: &AppEvent, _| {
+                if matches!(event, AppEvent::Directory) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+            app.update(cx, |state, cx| {
+                state.adopt_loaded_sidebar(
+                    crate::sidebar_load::LoadedSidebar {
+                        sidebar: Sidebar::default(),
+                        unread: Default::default(),
+                    },
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(directory_events.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.presences().unwrap(),
+            vec![("alice".to_owned(), "Available".to_owned())]
+        );
     }
 
     #[gpui_kit::test]
@@ -1516,4 +1750,45 @@ mod tests {
             vec!["Ada Lovelace".to_owned()]
         );
     }
+}
+
+/// How many addresses of one event are looked up at once.
+const ADDRESS_LOOKUP_GROUP: usize = 8;
+
+/// The user id of whoever has each address in the directory; `None` when nobody has it or the
+/// lookup failed. Only a person whose mail or sign-in name is the address counts.
+async fn lookup_addresses(
+    engine: Arc<Engine>,
+    addresses: Vec<String>,
+) -> Vec<(String, Option<String>)> {
+    let mut lookups = tokio::task::JoinSet::new();
+    for address in addresses.clone() {
+        let engine = engine.clone();
+        lookups.spawn(async move {
+            let users = engine.search_people(&address).await.unwrap_or_default();
+            let user_id = users
+                .into_iter()
+                .find(|user| {
+                    !user.id.is_empty()
+                        && teams_core::native::user_has_address(
+                            user.mail.as_deref(),
+                            user.user_principal_name.as_deref(),
+                            &address,
+                        )
+                })
+                .map(|user| user.id);
+            (address, user_id)
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(result) = lookups.join_next().await {
+        found.extend(result.ok());
+    }
+    // A lookup that panicked counts as failed, so it is not left pending.
+    for address in addresses {
+        if !found.iter().any(|(done, _)| *done == address) {
+            found.push((address, None));
+        }
+    }
+    found
 }

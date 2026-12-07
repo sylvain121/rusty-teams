@@ -5,9 +5,13 @@ mod http;
 pub mod msal_key;
 mod native;
 mod page_script;
+pub mod personal_account;
 mod request;
 mod scope;
 mod session;
+#[cfg(test)]
+mod test_tab;
+mod trace;
 mod transport;
 pub mod trusted_url;
 
@@ -16,9 +20,11 @@ pub use error::{Error, Result};
 pub use events::{TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
 pub use native::ensure_crypto_provider;
 pub use page_script::token_acquirer_script;
+pub use personal_account::is_consumer_token_refused;
 pub use request::{
     ApiResponse, AugloopExchange, AugloopStage, BodyToken, Method, Request, SignalrExchange,
 };
 pub use scope::{GRAPH, IC3, NestedApp, PRESENCE, SPACES, Scope};
 pub use session::{DEFAULT_ENDPOINT, Session, SessionConfig, TabHold, UNSEAL_SCRIPT};
+pub use trace::{RequestTrace, TraceSink};
 pub use transport::{BoxFuture, CdpTransport, Diagnosis, OpenedTab, Transport};

@@ -20,6 +20,9 @@ impl AppState {
         // Agenda / reminders poll — must not replace calendar_week.events.
         // That window is only ~today+7d; overwriting wiped earlier days in the
         // visible week/month and made entries "vanish" after delete or poll.
+        if self.calendar_events == events {
+            return;
+        }
         self.calendar_events = events;
         self.calls_list.invalidate();
         cx.emit(AppEvent::CallHistory);
@@ -30,6 +33,7 @@ impl AppState {
         if self.mode.demo {
             let mut events = demo_events(demo_anchor());
             events.extend(self.demo_meetings.iter().cloned());
+            crate::demo::add_organizer_addresses(&mut events);
             events.sort_by_key(|event| (event.start, event.end));
             self.apply_calendar(events, cx);
             if self.calendar_week.start.is_some() {

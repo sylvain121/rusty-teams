@@ -5,11 +5,7 @@ use serde_json::json;
 use super::join::JoinMode;
 use crate::app_state::AppState;
 
-pub const JOIN_FLAG: &str = "--join";
-pub const HANG_UP_FLAG: &str = "--hang-up";
-pub const ADMIT_ALL_FLAG: &str = "--admit-all";
-pub const UNMUTE_FLAG: &str = "--unmute";
-pub const CALL_FLAG: &str = "--call";
+pub use app_base::start_flags::{ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, UNMUTE_FLAG};
 const JOIN_COMMAND: &str = "join ";
 const HANG_UP_COMMAND: &str = "hang-up";
 const ADMIT_ALL_COMMAND: &str = "admit-all";
@@ -169,7 +165,7 @@ impl AppState {
             "input": format!("{:?}", model.input),
             "hold": format!("{:?}", model.hold),
             "cameraOn": model.camera_on,
-            "localShare": model.local_share,
+            "localShare": model.local_share_source.as_ref().map(|source| source.label()),
             "screenSharer": model.screen_sharer,
             "shareSources": model.share_sources.len(),
             "tiles": model.tiles.len(),
