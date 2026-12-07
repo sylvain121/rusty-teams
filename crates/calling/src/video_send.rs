@@ -203,7 +203,6 @@ pub struct LocalVideo {
     screen: Outgoing,
     lines: Option<VideoLines>,
     blur: Arc<BlurSettings>,
-    motion: bool,
     share_fps: Arc<AtomicU32>,
     camera_preview: bool,
     quality: VideoQuality,
@@ -236,7 +235,6 @@ impl LocalVideo {
             screen: Outgoing::new(factory, SCREEN_LABEL, PatternKind::Screen, true),
             lines: None,
             blur: Arc::new(BlurSettings::default()),
-            motion: false,
             share_fps: Arc::new(AtomicU32::new(SCREEN_SHARE_FPS)),
             camera_preview: false,
             quality: VideoQuality::default(),
@@ -267,7 +265,6 @@ impl LocalVideo {
     }
 
     pub fn set_motion(&mut self, motion: bool) {
-        self.motion = motion;
         self.share_fps.store(
             if motion {
                 MOTION_SHARE_FPS
@@ -280,9 +277,13 @@ impl LocalVideo {
             .lines
             .as_ref()
             .and_then(|lines| lines.share.as_ref())
-            .filter(|_| self.sharing())
+            .filter(|_| self.share_live())
         {
-            let _ = self.tune_share(&share.sender());
+            let _ = Self::apply_share_parameters(
+                &share.sender(),
+                self.effective_share_fps_limit(),
+                None,
+            );
         }
     }
 
@@ -290,16 +291,37 @@ impl LocalVideo {
         self.blur.set_standout(standout);
     }
 
-    fn tune_share(&self, sender: &RtpSender) -> Result<()> {
+    fn share_fps_limit(&self) -> f64 {
+        f64::from(self.share_fps.load(Ordering::Relaxed))
+    }
+
+    fn effective_share_fps_limit(&self) -> f64 {
+        let local = self.share_fps_limit();
+        let frame = unpack_size(self.screen.frame_size.load(Ordering::Relaxed));
+        let mixer = self
+            .screen
+            .requested
+            .as_ref()
+            .and_then(|requested| requested.limits.first())
+            .and_then(|limit| encoder_limits(limit, frame).max_framerate);
+        mixer.map_or(local, |limit| local.min(limit))
+    }
+
+    fn apply_share_parameters(
+        sender: &RtpSender,
+        framerate_limit: f64,
+        activate: Option<bool>,
+    ) -> Result<()> {
         let mut parameters = sender.parameters();
-        parameters.set_degradation_preference(if self.motion {
-            DegradationPreference::MaintainFramerate
-        } else {
-            DegradationPreference::MaintainResolution
-        });
-        let fps = f64::from(self.share_fps.load(Ordering::Relaxed));
+        // Software H.264 (OpenH264) screen-content rate control floors QP at
+        // 26, above libwebrtc's H.264 QualityScaler low threshold (24), so
+        // MaintainFramerate cannot recover after a downscale.
+        parameters.set_degradation_preference(DegradationPreference::MaintainResolution);
         for encoding in &mut parameters.encodings {
-            encoding.max_framerate = Some(fps);
+            encoding.max_framerate = Some(framerate_limit);
+            if let Some(active) = activate {
+                encoding.active = active;
+            }
         }
         sender
             .set_parameters(parameters)
@@ -328,7 +350,7 @@ impl LocalVideo {
     ) -> Result<Option<Vec<LayerPlan>>> {
         let sending = match source {
             SendSource::Camera => self.camera_on(),
-            SendSource::Screen => self.sharing(),
+            SendSource::Screen => self.share_live(),
         };
         let Some(sender) = self.sender_of(source).filter(|_| sending) else {
             // The controller often sends the limit before the source exists.
@@ -340,6 +362,7 @@ impl LocalVideo {
             });
             return Ok(None);
         };
+        let share_fps = self.share_fps_limit();
         let outgoing = match source {
             SendSource::Camera => &mut self.camera,
             SendSource::Screen => &mut self.screen,
@@ -359,6 +382,8 @@ impl LocalVideo {
             let mut plans = plan_layers(limits, frame, &rids);
             if source == SendSource::Camera {
                 Self::apply_bitrate_cap_to_plans(&mut plans, self.camera_bitrate_cap);
+            } else {
+                Self::apply_framerate_cap_to_plans(&mut plans, share_fps);
             }
             if plans.iter().any(|plan| plan.keyframe) {
                 Self::set_layers(&sender, &plans, KEYFRAME_NUDGE)?;
@@ -370,10 +395,16 @@ impl LocalVideo {
             return Ok(None);
         };
         let mut encoder = encoder_limits(limit, frame);
-        if source == SendSource::Camera
-            && let Some(cap) = self.camera_bitrate_cap
-        {
-            encoder.max_bitrate = Some(encoder.max_bitrate.map_or(cap, |max| max.min(cap)));
+        if source == SendSource::Camera {
+            if let Some(cap) = self.camera_bitrate_cap {
+                encoder.max_bitrate = Some(encoder.max_bitrate.map_or(cap, |max| max.min(cap)));
+            }
+        } else {
+            encoder.max_framerate = Some(
+                encoder
+                    .max_framerate
+                    .map_or(share_fps, |max| max.min(share_fps)),
+            );
         }
         if limit.keyframe {
             Self::set_limits(&sender, &encoder, KEYFRAME_NUDGE)?;
@@ -392,6 +423,14 @@ impl LocalVideo {
         for plan in plans {
             if let Some(limits) = plan.limits.as_mut() {
                 limits.max_bitrate = Some(limits.max_bitrate.map_or(cap, |max| max.min(cap)));
+            }
+        }
+    }
+
+    fn apply_framerate_cap_to_plans(plans: &mut [LayerPlan], cap: f64) {
+        for plan in plans {
+            if let Some(limits) = plan.limits.as_mut() {
+                limits.max_framerate = Some(limits.max_framerate.map_or(cap, |max| max.min(cap)));
             }
         }
     }
@@ -602,15 +641,57 @@ impl LocalVideo {
         self.portal_armed
     }
 
+    /// The system picker is open, or its pick is bound but `start_share` has
+    /// not put it on the line yet.
+    pub fn portal_awaiting_start(&self) -> bool {
+        self.portal_armed || self.portal_keep
+    }
+
+    /// A pick is bound to the capture but `start_share` has not put it on
+    /// the line. An open picker without a pick does not count: a new share
+    /// click may reopen it.
+    pub fn pick_waiting_for_line(&self) -> bool {
+        self.portal_keep
+    }
+
+    /// Stops a picker that is open, or a pick that never reached the line.
+    /// Returns whether there was one.
+    pub fn drop_unstarted_portal(&mut self) -> bool {
+        if !self.portal_awaiting_start() {
+            return false;
+        }
+        self.stop_share();
+        true
+    }
+
+    /// What `open_portal` leaves behind while the picker is open, without
+    /// opening the system picker.
+    #[cfg(test)]
+    pub(crate) fn arm_portal_for_test(&mut self) {
+        self.portal_generation = self.portal_generation.wrapping_add(1);
+        self.portal_armed = true;
+        self.screen.capture = Some(Capture::Task(spawn_pattern(
+            self.screen_sink(),
+            PatternKind::Screen,
+            None,
+        )));
+    }
+
+    /// A share the far side may be told about in offers and answers. An open
+    /// picker already holds the capture, so `sharing()` alone is too early.
+    pub fn share_live(&self) -> bool {
+        self.sharing() && !self.portal_awaiting_start()
+    }
+
     pub fn set_lines(&mut self, lines: VideoLines) -> Result<()> {
         self.clear_lines();
         if self.camera_on() {
             Self::begin_sending_on(&lines.camera, &self.camera.track)?;
         }
-        if self.sharing()
+        if self.share_live()
             && let Some(share) = &lines.share
         {
-            Self::begin_sending_on(share, &self.screen.track)?;
+            Self::begin_share_on(share, &self.screen.track, self.effective_share_fps_limit())?;
         }
         self.lines = Some(lines);
         Ok(())
@@ -629,6 +710,21 @@ impl LocalVideo {
     fn begin_sending_on(transceiver: &RtpTransceiver, track: &RtcVideoTrack) -> Result<()> {
         Self::ensure_send_direction(transceiver)?;
         Self::begin_sending(&transceiver.sender(), track)
+    }
+
+    fn begin_share_on(
+        transceiver: &RtpTransceiver,
+        track: &RtcVideoTrack,
+        framerate_limit: f64,
+    ) -> Result<()> {
+        Self::ensure_send_direction(transceiver)?;
+        let sender = transceiver.sender();
+        // Configure share parameters before attaching the track so the first
+        // frame never encodes under another degradation preference.
+        Self::apply_share_parameters(&sender, framerate_limit, Some(true))?;
+        sender
+            .set_track(Some(MediaStreamTrack::Video(track.clone())))
+            .map_err(|error| Error::Webrtc(error.to_string()))
     }
 
     fn begin_sending(sender: &RtpSender, track: &RtcVideoTrack) -> Result<()> {
@@ -921,7 +1017,7 @@ impl LocalVideo {
         if !self.is_available() {
             return Err(Error::Webrtc("video is switched off".into()));
         }
-        let keep = std::mem::take(&mut self.portal_keep) || self.portal_bound;
+        let keep = self.portal_keep || self.portal_bound;
         if !keep {
             self.portal_armed = false;
             self.portal_generation = self.portal_generation.wrapping_add(1);
@@ -942,8 +1038,19 @@ impl LocalVideo {
             };
             self.screen.capture = Some(capture);
         }
-        Self::begin_sending_on(&share, &self.screen.track)?;
-        let _ = self.tune_share(&share.sender());
+        if let Err(error) =
+            Self::begin_share_on(share, &self.screen.track, self.effective_share_fps_limit())
+        {
+            // A capture started here has no Stop button yet. Stop it so a
+            // later offer cannot send it. A pick stays for the caller.
+            if !keep {
+                self.stop_share();
+            }
+            return Err(error);
+        }
+        // Only a pick on the line is done waiting. On a send failure the pick
+        // must still count as waiting so the caller stops its capture.
+        self.portal_keep = false;
         self.record_refreshed_send_limits();
         Ok(())
     }
@@ -973,6 +1080,183 @@ mod tests {
     use libwebrtc::MediaType;
     use libwebrtc::peer_connection_factory::RtcConfiguration;
     use libwebrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
+
+    #[tokio::test]
+    async fn an_open_or_unstarted_portal_pick_is_not_a_live_share() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let factory = crate::devices::shared_factory();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(sender.clone()),
+            sender,
+        );
+        // What `open_portal` leaves behind: the capture runs, the picker is open.
+        video.portal_generation = 7;
+        video.portal_armed = true;
+        video.screen.capture = Some(Capture::Task(spawn_pattern(
+            video.screen_sink(),
+            PatternKind::Screen,
+            None,
+        )));
+        assert!(video.sharing() && video.portal_awaiting_start());
+        assert!(!video.share_live(), "an open picker is no share yet");
+        assert!(video.accept_portal(7));
+        assert!(video.portal_awaiting_start());
+        assert!(!video.share_live(), "a pick waits for StartShare");
+        video.portal_keep = false;
+        assert!(video.share_live(), "a started portal share is live");
+        video.stop_share();
+        assert!(!video.sharing() && !video.share_live() && !video.portal_awaiting_start());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unstarted_pick_stops_its_capture_and_leaves_others_alone() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let factory = crate::devices::shared_factory();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(sender.clone()),
+            sender,
+        );
+        assert!(!video.drop_unstarted_portal());
+        video.arm_portal_for_test();
+        assert!(video.drop_unstarted_portal());
+        assert!(!video.sharing() && !video.portal_awaiting_start());
+        video.arm_portal_for_test();
+        assert!(video.accept_portal(video.portal_generation));
+        assert!(video.drop_unstarted_portal(), "a bound pick is dropped too");
+        assert!(!video.sharing());
+    }
+
+    #[tokio::test]
+    async fn only_a_bound_pick_waits_for_the_line_and_reopening_drops_the_old_one() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let factory = crate::devices::shared_factory();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(sender.clone()),
+            sender,
+        );
+        video.arm_portal_for_test();
+        let first = video.portal_generation;
+        assert!(
+            !video.pick_waiting_for_line(),
+            "an open picker may be reopened"
+        );
+        // A second click reopens the picker; the first pick is stale.
+        video.arm_portal_for_test();
+        assert!(
+            !video.accept_portal(first),
+            "the old picker's pick is dropped"
+        );
+        assert!(!video.share_live());
+        assert!(video.accept_portal(video.portal_generation));
+        assert!(video.pick_waiting_for_line());
+        assert!(!video.share_live());
+        video.stop_share();
+        assert!(!video.pick_waiting_for_line() && !video.sharing());
+    }
+
+    #[tokio::test]
+    async fn a_pick_that_cannot_start_sending_still_waits_for_its_stop() {
+        let factory = crate::devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .expect("peer");
+        let line = |stream: &str| {
+            peer.add_transceiver_for_media(
+                MediaType::Video,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendRecv,
+                    stream_ids: vec![stream.into()],
+                    send_encodings: Vec::new(),
+                },
+            )
+            .expect("transceiver")
+        };
+        let camera = line("camera");
+        let share = line("share");
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(updates.clone()),
+            updates,
+        );
+        video
+            .set_lines(VideoLines {
+                camera,
+                share: Some(share.clone()),
+            })
+            .expect("lines");
+        video.arm_portal_for_test();
+        assert!(video.accept_portal(video.portal_generation));
+        // A stopped line refuses to send.
+        share.stop().expect("stop line");
+        let source = ShareSource {
+            id: 1,
+            kind: ShareKind::Screen,
+            title: "Test screen".into(),
+        };
+        assert!(video.start_share(&source).is_err());
+        assert!(
+            video.pick_waiting_for_line(),
+            "a pick that never reached the line must stay droppable"
+        );
+        assert!(video.drop_unstarted_portal());
+        assert!(!video.sharing());
+        peer.close();
+    }
+
+    #[tokio::test]
+    async fn a_new_capture_that_cannot_start_sending_is_stopped() {
+        let factory = crate::devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .expect("peer");
+        let line = |stream: &str| {
+            peer.add_transceiver_for_media(
+                MediaType::Video,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendRecv,
+                    stream_ids: vec![stream.into()],
+                    send_encodings: Vec::new(),
+                },
+            )
+            .expect("transceiver")
+        };
+        let camera = line("camera");
+        let share = line("share");
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(updates.clone()),
+            updates,
+        );
+        video
+            .set_lines(VideoLines {
+                camera,
+                share: Some(share.clone()),
+            })
+            .expect("lines");
+        // A stopped line refuses to send.
+        share.stop().expect("stop line");
+        let source = ShareSource {
+            id: 1,
+            kind: ShareKind::Screen,
+            title: "Test screen".into(),
+        };
+        assert!(video.start_share(&source).is_err());
+        assert!(
+            !video.sharing() && !video.share_live(),
+            "a capture without a Stop button must not keep running"
+        );
+        peer.close();
+    }
 
     #[tokio::test]
     async fn a_camera_preview_runs_without_a_line_and_stops_cleanly() {
@@ -1113,5 +1397,153 @@ mod tests {
         assert_eq!(VideoMode::parse(Some("Pattern")), VideoMode::Pattern);
         assert_eq!(VideoMode::parse(Some("off")), VideoMode::Off);
         assert_eq!(VideoMode::parse(Some("whatever")), VideoMode::Platform);
+    }
+
+    #[tokio::test]
+    async fn screen_sharing_keeps_maintain_resolution_across_motion_toggles_rebinds_and_restarts() {
+        let factory = crate::devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .expect("peer");
+        let make_lines = || {
+            let camera = peer
+                .add_transceiver_for_media(
+                    MediaType::Video,
+                    RtpTransceiverInit {
+                        direction: RtpTransceiverDirection::SendRecv,
+                        stream_ids: vec!["camera".into()],
+                        send_encodings: Vec::new(),
+                    },
+                )
+                .expect("camera");
+            let share = peer
+                .add_transceiver_for_media(
+                    MediaType::Video,
+                    RtpTransceiverInit {
+                        direction: RtpTransceiverDirection::SendRecv,
+                        stream_ids: vec!["screen".into()],
+                        send_encodings: Vec::new(),
+                    },
+                )
+                .expect("share");
+            (camera, share)
+        };
+        let assert_share_sender =
+            |share: &RtpTransceiver, expected_track_id: &str, expected_fps: f64| {
+                let sender = share.sender();
+                assert_eq!(sender.track().expect("share track").id(), expected_track_id);
+                let parameters = sender.parameters();
+                assert_eq!(
+                    parameters.degradation_preference(),
+                    Some(DegradationPreference::MaintainResolution)
+                );
+                assert!(parameters.encodings[0].active);
+                assert_eq!(parameters.encodings[0].max_framerate, Some(expected_fps));
+            };
+
+        let (camera, share) = make_lines();
+        let (updates, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Pattern,
+            VideoHub::new(updates.clone()),
+            updates,
+        );
+        let share_track_id = video.share_track().id();
+        video
+            .set_lines(VideoLines {
+                camera: camera.clone(),
+                share: Some(share.clone()),
+            })
+            .expect("initial lines");
+        video
+            .start_camera(&DeviceChoice::SystemDefault)
+            .expect("start camera");
+        assert_eq!(
+            camera.sender().parameters().degradation_preference(),
+            Some(DegradationPreference::MaintainFramerate)
+        );
+        video.stop_camera();
+
+        let source = ShareSource {
+            id: 0,
+            kind: ShareKind::Screen,
+            title: String::new(),
+        };
+        video.start_share(&source).expect("start share");
+        assert_share_sender(&share, &share_track_id, f64::from(SCREEN_SHARE_FPS));
+
+        let (camera_detail, share_detail) = make_lines();
+        video
+            .set_lines(VideoLines {
+                camera: camera_detail,
+                share: Some(share_detail.clone()),
+            })
+            .expect("rebind lines with motion off");
+        assert!(!share.sender().parameters().encodings[0].active);
+        assert_share_sender(&share_detail, &share_track_id, f64::from(SCREEN_SHARE_FPS));
+
+        video
+            .apply_send_limit(
+                SendSource::Screen,
+                &[SendLimit {
+                    max_fps: Some(30.0),
+                    ..SendLimit::default()
+                }],
+            )
+            .expect("mixer 30 fps limit");
+        assert_share_sender(&share_detail, &share_track_id, f64::from(SCREEN_SHARE_FPS));
+
+        video.set_motion(true);
+        assert_share_sender(&share_detail, &share_track_id, f64::from(MOTION_SHARE_FPS));
+
+        video
+            .apply_send_limit(
+                SendSource::Screen,
+                &[SendLimit {
+                    max_fps: Some(10.0),
+                    ..SendLimit::default()
+                }],
+            )
+            .expect("mixer 10 fps limit");
+        assert_share_sender(&share_detail, &share_track_id, 10.0);
+
+        let (camera_motion, share_motion) = make_lines();
+        video
+            .set_lines(VideoLines {
+                camera: camera_motion,
+                share: Some(share_motion.clone()),
+            })
+            .expect("rebind lines under mixer cap");
+        assert!(!share_detail.sender().parameters().encodings[0].active);
+        assert_share_sender(&share_motion, &share_track_id, 10.0);
+
+        video.set_motion(false);
+        assert_share_sender(&share_motion, &share_track_id, 10.0);
+
+        video.set_motion(true);
+        assert_share_sender(&share_motion, &share_track_id, 10.0);
+
+        video.stop_share();
+        assert!(!share_motion.sender().parameters().encodings[0].active);
+
+        video.arm_portal_for_test();
+        let (camera_portal, share_portal) = make_lines();
+        video
+            .set_lines(VideoLines {
+                camera: camera_portal,
+                share: Some(share_portal.clone()),
+            })
+            .expect("rebind lines while portal picker is open");
+        assert_eq!(
+            share_portal.sender().parameters().degradation_preference(),
+            None
+        );
+        assert!(video.accept_portal(video.portal_generation));
+        video.start_share(&source).expect("start portal share");
+        assert_share_sender(&share_portal, &share_track_id, 10.0);
+
+        video.stop_share();
+        peer.close();
     }
 }

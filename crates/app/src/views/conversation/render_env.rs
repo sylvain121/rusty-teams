@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::*;
@@ -86,8 +86,11 @@ impl RenderEnv {
                     .filter_map(ReactionChip::custom_emoji_image),
             )
             .chain(
-                app_ui_kit::render::blocks::emoji_urls(&message.blocks)
+                // A jumbo row draws its emoji big and animated, not its text blocks.
+                (message.jumbo.is_none())
+                    .then(|| app_ui_kit::render::blocks::emoji_urls(&message.blocks))
                     .into_iter()
+                    .flatten()
                     .map(inline_emoji_image),
             )
             .filter(|image| self.app.read(cx).directory.image(&image.url).is_none())
@@ -221,7 +224,7 @@ impl RenderEnv {
             .filter(|_| actionable)
             .map(|entity| {
                 let this = entity.read(cx);
-                let mine = message
+                let mine: HashSet<String> = message
                     .reactions
                     .iter()
                     .filter(|chip| chip.mine)
@@ -237,13 +240,21 @@ impl RenderEnv {
                                 .as_ref()
                                 .map(|refresh| (index, refresh.action.clone()))
                         });
-                let menu = this.message_menu(message, mine, refresh, view.clone(), cx);
-                let react = menu.react.clone();
                 let visible = this.toolbar_visible(&message.key, cx);
+                let menu = visible
+                    .then(|| this.message_menu(message, mine.clone(), refresh, view.clone(), cx));
+                let react = menu
+                    .as_ref()
+                    .map(|menu| menu.react.clone())
+                    .unwrap_or_else(|| this.reaction_handler(&message.key, view.clone()));
                 let controls = (!message.reactions.is_empty())
                     .then(|| this.reaction_controls(&message.key, view.clone()));
-                let adder = (!message.reactions.is_empty()).then(|| menu.reaction_adder());
-                (visible.then_some(menu), Some(react), controls, adder)
+                let adder = (!message.reactions.is_empty()).then(|| {
+                    menu.as_ref()
+                        .map(|menu| menu.reaction_adder())
+                        .unwrap_or_else(|| this.reaction_adder(&message.key, mine, view.clone()))
+                });
+                (menu, Some(react), controls, adder)
             })
             .unwrap_or((None, None, None, None));
         let right_click_opens_actions = self.app.read(cx).actions_on_right_click;
@@ -513,7 +524,7 @@ impl RenderEnv {
         })
     }
 
-    fn request_author_presence(&self, message: &MessageRow, cx: &mut App) {
+    pub(super) fn request_author_presence(&self, message: &MessageRow, cx: &mut App) {
         let Some(sender_id) = message.sender_id.clone().filter(|_| !message.own) else {
             return;
         };

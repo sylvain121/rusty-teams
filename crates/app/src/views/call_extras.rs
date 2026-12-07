@@ -7,13 +7,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::call_organizer::pill;
 use super::call_view::{BANNER_HEIGHT, MENU_WIDTH};
+use super::call_view_menu::switch_item;
 use super::transfer_picker::{PickerMode, TransferPicker};
 use super::widgets::icon;
 use crate::app_state::AppState;
@@ -340,11 +340,29 @@ pub struct CameraMenu {
     pub pick: BackgroundPick,
     pub images: Vec<(String, String, Option<PathBuf>)>,
     pub customs: Vec<PathBuf>,
-    pub effects: CameraEffects,
     pub quality: calling::VideoQuality,
 }
 
 impl CameraMenu {
+    /// The chosen background's name, in the words the menu uses.
+    pub fn label(&self) -> String {
+        match &self.pick {
+            BackgroundPick::None => tr("calls.chrome.background_none"),
+            BackgroundPick::Blur => tr("calls.chrome.background_blur"),
+            BackgroundPick::Default(id) => self
+                .images
+                .iter()
+                .find(|(known, _, _)| known == id)
+                .map_or_else(
+                    || tr("calls.chrome.background"),
+                    |(_, name, _)| name.clone(),
+                ),
+            BackgroundPick::Custom(path) => path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+        }
+    }
+
     pub fn of(state: &AppState) -> Self {
         let library = &state.call_backgrounds;
         CameraMenu {
@@ -360,8 +378,13 @@ impl CameraMenu {
                     )
                 })
                 .collect(),
-            customs: library.customs.clone(),
-            effects: state.call_effects,
+            // A picture deleted since it was added would be an empty tile.
+            customs: library
+                .customs
+                .iter()
+                .filter(|path| path.exists())
+                .cloned()
+                .collect(),
             quality: state.call_video_quality,
         }
     }
@@ -437,41 +460,27 @@ fn thumbnail(
         .into_any_element()
 }
 
-fn effect_change(
-    app: &Entity<AppState>,
-    change: fn(&mut CameraEffects),
-) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let app = app.clone();
-    move |_, _, cx| {
-        app.update(cx, |state, cx| {
-            let mut effects = state.call_effects;
-            change(&mut effects);
-            state.set_call_effects(effects, cx);
-        })
-    }
-}
-
 fn effect_switch_item(
     app: &Entity<AppState>,
     id: &'static str,
     label: String,
-    on: bool,
+    on: fn(&CameraEffects) -> bool,
     change: fn(&mut CameraEffects),
 ) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, _| {
-        h_flex()
-            .id(id)
-            .w_full()
-            .gap(px(16.))
-            .items_center()
-            .justify_between()
-            .child(label.clone())
-            .child(Switch::new(id).checked(on))
-    })
-    .on_click(effect_change(app, change))
+    switch_item(
+        id,
+        label,
+        app,
+        move |state| on(&state.call_effects),
+        move |state, cx| {
+            let mut effects = state.call_effects;
+            change(&mut effects);
+            state.set_call_effects(effects, cx);
+        },
+    )
 }
 
-pub fn effect_items(popup: PopupMenu, app: &Entity<AppState>, effects: CameraEffects) -> PopupMenu {
+pub fn effect_items(popup: PopupMenu, app: &Entity<AppState>) -> PopupMenu {
     popup
         .separator()
         .item(PopupMenuItem::label(tr("calls.chrome.effects")))
@@ -479,28 +488,28 @@ pub fn effect_items(popup: PopupMenu, app: &Entity<AppState>, effects: CameraEff
             app,
             "call-effect-mirror",
             tr("calls.chrome.mirror_video"),
-            effects.mirror,
+            |effects| effects.mirror,
             |effects| effects.mirror = !effects.mirror,
         ))
         .item(effect_switch_item(
             app,
             "call-effect-framing",
             tr("calls.chrome.auto_framing"),
-            effects.auto_framing,
+            |effects| effects.auto_framing,
             |effects| effects.auto_framing = !effects.auto_framing,
         ))
         .item(effect_switch_item(
             app,
             "call-effect-brightness",
             tr("calls.chrome.adjust_brightness"),
-            effects.adjust_brightness,
+            |effects| effects.adjust_brightness,
             |effects| effects.adjust_brightness = !effects.adjust_brightness,
         ))
         .item(effect_switch_item(
             app,
             "call-effect-soft-focus",
             tr("calls.chrome.soft_focus"),
-            effects.soft_focus,
+            |effects| effects.soft_focus,
             |effects| effects.soft_focus = !effects.soft_focus,
         ))
 }

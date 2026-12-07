@@ -58,6 +58,7 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
             tr("settings.general.open_in_background"),
             tr("settings.general.show_in_tray"),
             tr("settings.general.close_to_tray"),
+            tr("settings.general.confirm_quit_in_call"),
             tr("settings.general.external_browser"),
             tr("settings.general.up_arrow"),
             tr("settings.general.translate_into"),
@@ -101,8 +102,9 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
         SettingsSection::Devices => vec![
             "Speaker".to_owned(),
             "Microphone".to_owned(),
-            "Noise suppression".to_owned(),
-            "Music mode".to_owned(),
+            tr("settings.devices.auto_gain"),
+            tr("settings.devices.noise_suppression"),
+            tr("calls.chrome.music_mode"),
             "Camera".to_owned(),
             "Background".to_owned(),
             "Soft focus".to_owned(),
@@ -396,6 +398,7 @@ mod tests {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
         assert!(matches(SettingsSection::Chats, "read receipts"));
+        assert!(matches(SettingsSection::General, "quitting during a call"));
         assert!(matches(SettingsSection::Devices, "MICRO"));
         assert!(matches(SettingsSection::Calls, "calls"));
         assert!(!matches(SettingsSection::Appearance, "receipts"));
@@ -412,6 +415,7 @@ mod tests {
                 "settings.general.open_in_background",
                 "settings.general.show_in_tray",
                 "settings.general.close_to_tray",
+                "settings.general.confirm_quit_in_call",
                 "settings.general.up_arrow",
                 "settings.general.translate_into",
                 "settings.general.behavior_title",
@@ -442,6 +446,11 @@ mod tests {
                 "settings.chats.muted_section",
                 "settings.chats.enter_to",
                 "settings.chats.markdown",
+            ],
+            SettingsSection::Devices => &[
+                "settings.devices.auto_gain",
+                "settings.devices.noise_suppression",
+                "calls.chrome.music_mode",
             ],
             SettingsSection::Calendar => &super::CALENDAR_VIEW_TERMS,
             SettingsSection::CalendarAccounts => &super::CALENDAR_ACCOUNTS_TERMS,
@@ -479,8 +488,17 @@ mod tests {
                     label(section)
                 );
             }
-            if search_term_keys(section).is_empty() {
-                for term in search_terms(section) {
+            let translated: Vec<String> = search_term_keys(section)
+                .iter()
+                .map(|key| crate::i18n::tr(key))
+                .collect();
+            let check_literals =
+                search_term_keys(section).is_empty() || section == SettingsSection::Devices;
+            if check_literals {
+                for term in search_terms(section)
+                    .into_iter()
+                    .filter(|term| !translated.contains(term))
+                {
                     assert!(
                         source.contains(&term),
                         "{term} is not on {}",
