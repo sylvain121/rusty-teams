@@ -84,6 +84,13 @@ impl FileKind {
     }
 }
 
+/// The highlighter language for a text or code file the viewer opens, by extension; `plaintext`
+/// shows it without colours. `None` when no grammar matches; the viewer shows those as plain text.
+pub fn preview_language(name: &str) -> Option<&'static str> {
+    let (_, extension) = name.rsplit_once('.')?;
+    crate::code_language(extension).map(|language| language.id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuoteInfo {
     pub message_id: String,
@@ -952,6 +959,38 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_text_and_code_files_have_a_preview_language() {
+        assert_eq!(preview_language("main.RS"), Some("rust"));
+        assert_eq!(preview_language("tool.py"), Some("python"));
+        assert_eq!(preview_language("README.md"), Some("markdown"));
+        assert_eq!(preview_language("notes.txt"), Some(crate::PLAIN_LANGUAGE));
+        assert_eq!(preview_language("run.sh"), Some("bash"));
+        for name in [
+            "a.docx", "a.xlsx", "a.pdf", "a.png", "a.zip", "a.mp4", "a.csv", "noext", "a.xyz",
+            ".bashrc", "Makefile",
+        ] {
+            assert_eq!(preview_language(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn files_without_a_known_extension_are_other_and_open_as_plain_text() {
+        for name in [
+            ".bashrc",
+            "Makefile",
+            "Dockerfile.dev",
+            ".env.local",
+            "base.apk",
+            "notes.xyz",
+        ] {
+            assert_eq!(FileKind::from_name(name), FileKind::Other, "{name}");
+        }
+        for name in ["a.docx", "a.pdf"] {
+            assert_ne!(FileKind::from_name(name), FileKind::Other, "{name}");
+        }
+    }
+
     fn record(body_html: &str, attachments_json: &str) -> MessageRecord {
         MessageRecord {
             subject: None,
@@ -1022,6 +1061,67 @@ mod tests {
         assert_eq!((found[1].width, found[1].height), (Some(64), None));
         assert!(found[0].id.starts_with("0-"));
         assert!(found[1].id.starts_with("1-"));
+    }
+
+    #[test]
+    fn teams_gateway_pictures_and_clips_all_show_and_the_clips_play() {
+        let object = |id: &str, view: &str| {
+            format!("https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/{id}/views/{view}")
+        };
+        let picture = |id: &str| {
+            format!(
+                r#"<p><img src="{}" itemscope="" itemtype="http://schema.skype.com/AMSImage" style="width:250px; height:250px"></p>"#,
+                object(id, "imgo")
+            )
+        };
+        let clip = |id: &str| {
+            format!(
+                r#"<p><video src="{}" itemscope="" itemtype="http://schema.skype.com/AMSVideo" data-duration="PT14S" style="width:540px; height:960px"></video></p>"#,
+                object(id, "video")
+            )
+        };
+        let html = [
+            picture("0-weu-d1-p1"),
+            picture("0-weu-d1-p2"),
+            clip("0-weu-d1-c1"),
+            clip("0-weu-d1-c2"),
+            clip("0-weu-d1-c3"),
+        ]
+        .concat();
+        let shown = [
+            object("0-weu-d1-p1", "imgo"),
+            object("0-weu-d1-p2", "imgo"),
+            object("0-weu-d1-c1", "thumbnail"),
+            object("0-weu-d1-c2", "thumbnail"),
+            object("0-weu-d1-c3", "thumbnail"),
+        ];
+
+        let span_images: Vec<String> = html_to_spans(&html)
+            .into_iter()
+            .filter_map(|span| match span {
+                Span::Image { hosted_content_url } => Some(hosted_content_url),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(span_images, shown);
+
+        let found = images(&record(&html, "[]"));
+        let urls: Vec<&str> = found.iter().map(|image| image.url.as_str()).collect();
+        assert_eq!(urls, shown);
+        for clip in &found[2..] {
+            assert_eq!((clip.width, clip.height), (Some(540), Some(960)));
+        }
+        let played: Vec<Option<String>> = found.iter().map(ImageRef::video_url).collect();
+        assert_eq!(
+            played,
+            [
+                None,
+                None,
+                Some(object("0-weu-d1-c1", "video")),
+                Some(object("0-weu-d1-c2", "video")),
+                Some(object("0-weu-d1-c3", "video")),
+            ]
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod title_bar;
 mod touch_selection;
 mod virtual_list;
 mod window_border;
+pub use window_border::{WindowCornerRadius, window_corner_radii};
 mod window_ext;
 
 pub(crate) mod actions {
@@ -97,6 +98,7 @@ pub use crate::Disableable;
 pub use element_ext::*;
 pub use global_state::GlobalState;
 pub use gpui_base::Root;
+pub use root::set_overlay_text_selection_scope;
 pub use gpui_base::animation;
 #[doc(hidden)]
 pub(crate) use gpui_base::resize_handle;

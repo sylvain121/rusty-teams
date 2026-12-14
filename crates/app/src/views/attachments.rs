@@ -35,6 +35,8 @@ const LOCAL_IMAGE_PREFIX: &str = "../hostedContents/";
 const LOCAL_IMAGE_SUFFIX: &str = "/$value";
 
 pub type FileActivate = Rc<dyn Fn(usize, &mut App)>;
+/// Opens the file in the text viewer; false when the file is not opened in the viewer.
+pub type FilePreview = Rc<dyn Fn(usize, &mut Window, &mut App) -> bool>;
 /// Opens the image viewer, or plays the clip for a video thumbnail.
 pub type ImageOpen = Rc<dyn Fn(&ImageRef, &mut App)>;
 #[derive(Clone)]
@@ -47,6 +49,7 @@ pub struct ImageActions {
 pub struct FileActions {
     pub states: Vec<Option<DownloadState>>,
     pub activate: FileActivate,
+    pub preview: FilePreview,
 }
 
 pub fn fit_image(size: Option<(u32, u32)>) -> (f32, f32) {
@@ -374,6 +377,7 @@ fn file_view(
 ) -> AnyElement {
     let badge = file_badge(card.kind, FILE_BADGE_SIZE);
     let url = card.open_url.clone();
+    let preview_file = actions.map(|actions| actions.preview.clone());
     let state = actions
         .and_then(|actions| actions.states.get(index))
         .and_then(Option::as_ref);
@@ -438,7 +442,14 @@ fn file_view(
                     .bg(theme::accent()),
             )
         })
-        .on_click(move |_, _, cx| app_base::open_link::open_url(cx, &url))
+        .on_click(move |_, window, cx| {
+            if !preview_file
+                .as_ref()
+                .is_some_and(|preview| preview(index, window, cx))
+            {
+                app_base::open_link::open_url(cx, &url)
+            }
+        })
         .into_any_element()
 }
 
@@ -474,6 +485,23 @@ fn placements(blocks: &[Block], images: &[ImageRef], local_count: usize) -> Vec<
         })
         .filter_map(|url| placement(url, images, local_count))
         .collect()
+}
+
+/// The width an image in a table cell is drawn at, as `message_body` places it.
+pub fn table_image_width(
+    url: &str,
+    images: &[ImageRef],
+    local_images: &[LocalImage],
+    sent_previews: &[LocalImage],
+    directory: &Directory,
+) -> Option<f32> {
+    Some(match placement(url, images, local_images.len())? {
+        Placement::Remote(position) => {
+            let preview = sent_preview(images, position, sent_previews);
+            image_size(&images[position], directory, preview).0
+        }
+        Placement::Local(position) => fit_image(local_images[position].size).0,
+    })
 }
 
 fn draws_images(block: &Block) -> bool {
@@ -528,7 +556,9 @@ pub fn message_body(
             Block::Table { header, rows } => {
                 let table_id = format!("{id}-table-{index}");
                 elements.push(render_table(*header, rows, &table_id, own, cx, &|url| {
-                    placed_view(url, &table_id)
+                    let width =
+                        table_image_width(url, images, local_images, sent_previews, directory)?;
+                    Some((placed_view(url, &table_id)?, width))
                 }));
             }
             _ => {}
@@ -666,6 +696,7 @@ mod tests {
             rows: vec![vec![TableCell {
                 inline: Default::default(),
                 images: vec!["b".into()],
+                align: Default::default(),
             }]],
         };
         assert_eq!(placements(&[table], &images, 0), vec![Placement::Remote(1)]);

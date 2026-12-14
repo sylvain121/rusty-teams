@@ -3,7 +3,10 @@ use super::*;
 use super::super::composer::{EditPreview, Outgoing, ReplyPreview};
 use crate::app_state::Selection;
 use crate::notice::short_error;
-use crate::outbox::{Delivered, deliver, new_outbox_id, outbox_record, outgoing_of};
+use crate::outbox::{
+    Delivered, deliver, deliver_personal, new_outbox_id, outbox_record, outgoing_of,
+    refresh_personal_conversation,
+};
 use crate::pending_rows::pending_row;
 use crate::rows::{Delivery, Row, message_draft, reply_excerpt};
 use crate::runtime;
@@ -121,6 +124,64 @@ impl ConversationView {
             composer.focus(window, cx);
         });
     }
+    /// Right-click reply: on the message already quoted it drops the quote and keeps the text, on any other
+    /// message it quotes that one instead. During an edit the composer shows the edit, not a quote, so a
+    /// right-click always ends the edit (the draft from before it comes back) and quotes the message.
+    pub(super) fn toggle_reply(
+        &mut self,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composer = if self.in_feed() {
+            self.reply_composer
+                .clone()
+                .filter(|_| self.reply_root.is_some())
+        } else {
+            Some(self.composer.clone())
+        };
+        let drops_quote = composer.as_ref().is_some_and(|composer| {
+            let composer = composer.read(cx);
+            right_click_drops_quote(
+                composer.reply_target_id(),
+                composer.is_editing(),
+                message_id,
+            )
+        });
+        match composer {
+            Some(composer) if drops_quote => {
+                composer.update(cx, |composer, cx| composer.set_reply(None, cx));
+            }
+            _ => self.begin_reply(message_id, window, cx),
+        }
+    }
+    /// Escape in the chat composer drops the quote and keeps the text, as in Teams. It comes last: the composer's own
+    /// popups, an edit, forward selection and the view's Escape (feed reply box, new post, thread view) take it
+    /// first. While an IME is composing, Escape belongs to the IME (it cancels the candidate) and the quote stays.
+    pub(super) fn drop_reply_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.in_feed() {
+            return false;
+        }
+        let composer = self.composer.clone();
+        let quoted = {
+            let composer = composer.read(cx);
+            composer.reply_target_id().is_some()
+                && !composer.is_editing()
+                && composer.has_focus(window, cx)
+        };
+        quoted
+            && composer.update(cx, |composer, cx| {
+                let composing = composer.is_composing(window, cx);
+                if !composing {
+                    composer.set_reply(None, cx);
+                }
+                !composing
+            })
+    }
     pub(super) fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_outgoing.clear();
@@ -213,7 +274,12 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let state = self.app.read(cx);
-        let (mode, engine, store) = (state.mode, state.engine.clone(), state.store.clone());
+        let (mode, engine, store, personal_ready) = (
+            state.mode,
+            state.engine.clone(),
+            state.store.clone(),
+            state.personal_session.is_some(),
+        );
         let Some(current) = self.current.as_ref() else {
             return;
         };
@@ -227,7 +293,7 @@ impl ConversationView {
             );
             return;
         }
-        let Some(engine) = engine else {
+        if engine.is_none() && !personal_ready {
             self.discard_outbox_row(&id, cx);
             self.restore_unsent(
                 "Not connected yet: nothing was sent",
@@ -237,9 +303,9 @@ impl ConversationView {
                 cx,
             );
             return;
-        };
+        }
         let conversation_id = current.selection.conversation_id().to_owned();
-        let (target, thread_root_id) = self.outbox_route(reply_root);
+        let (target, thread_root_id) = self.outbox_route(reply_root.clone());
         let created_at = Utc::now();
         self.push_pending(
             id.clone(),
@@ -270,6 +336,61 @@ impl ConversationView {
                 .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         }
 
+        // Personal path (ADR 0031): no Graph Engine — immediate personal write + finish_send.
+        let Some(engine) = engine else {
+            let session = self
+                .app
+                .read(cx)
+                .personal_session
+                .clone()
+                .expect("personal_ready checked above");
+            let store = store.clone();
+            let outgoing_for_send = outgoing.clone();
+            let refresh_session = session.clone();
+            let refresh_store = store.clone();
+            let refresh_conversation = conversation_id.clone();
+            let receiver = runtime::spawn(async move {
+                deliver_personal(
+                    &session,
+                    &store,
+                    &conversation_id,
+                    target,
+                    &outgoing_for_send,
+                )
+                .await
+            });
+            let (app, conversation) = (self.app.clone(), refresh_conversation.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                let result = receiver.await;
+                let accepted = matches!(result, Ok(Ok(_)));
+                settle_send(&this, &app, &id, conversation, result, cx);
+                if !accepted {
+                    return;
+                }
+                // Peer replies: refresh after Sending is cleared.
+                let session = refresh_session;
+                let store = refresh_store;
+                let conversation_id = refresh_conversation.clone();
+                let refreshed = runtime::spawn(async move {
+                    refresh_personal_conversation(&session, &store, &conversation_id).await
+                })
+                .await
+                .unwrap_or(false);
+                if refreshed {
+                    this.update(cx, |this, cx| {
+                        this.app.update(cx, |_, cx| {
+                            cx.emit(AppEvent::Messages(refresh_conversation));
+                        });
+                        this.rebuild(false, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
+        };
+
+        let (app, conversation) = (self.app.clone(), conversation_id.clone());
         let receiver = runtime::spawn(async move {
             deliver(
                 &engine,
@@ -282,8 +403,7 @@ impl ConversationView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
-            this.update(cx, |this, cx| this.finish_send(&id, result, cx))
-                .ok();
+            settle_send(&this, &app, &id, conversation, result, cx);
         })
         .detach();
     }
@@ -603,6 +723,7 @@ impl ConversationView {
         let subject = edit
             .post
             .then(|| outgoing.subject.clone().unwrap_or_default());
+        let personal_session = state.personal_session.clone().filter(|_| !mode.read_only);
         if mode.demo {
             if let Some(mut record) = self.own_record(&edit.message_id, cx) {
                 record.body_html = outgoing.html();
@@ -616,14 +737,15 @@ impl ConversationView {
             }
             return;
         }
-        let Some(engine) = engine.filter(|_| !mode.read_only) else {
+        let engine = engine.filter(|_| !mode.read_only);
+        if engine.is_none() && personal_session.is_none() {
             self.notice = Some("Read-only mode: edit not saved".to_owned());
             self.show_main_composer(cx);
             self.composer
                 .update(cx, |composer, cx| composer.restore(&outgoing, window, cx));
             cx.notify();
             return;
-        };
+        }
         let original = self.own_record(&edit.message_id, cx);
         if let Some(mut record) = original.clone() {
             record.body_html = outgoing.html();
@@ -640,15 +762,29 @@ impl ConversationView {
         let sent = outgoing.clone();
         let edited_conversation = conversation_id.clone();
         let receiver = runtime::spawn(async move {
-            engine
-                .edit_post_html(
+            if let Some(engine) = engine {
+                engine
+                    .edit_post_html(
+                        &conversation_id,
+                        &edit.message_id,
+                        &sent.html(),
+                        &sent.mentions,
+                        subject.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| short_error(&error))
+            } else {
+                let session = personal_session.expect("personal session");
+                let messages = chatsvc::personal::messages(&session);
+                chatsvc::personal::edit_html(
+                    &messages,
                     &conversation_id,
                     &edit.message_id,
                     &sent.html(),
-                    &sent.mentions,
-                    subject.as_deref(),
                 )
                 .await
+                .map_err(|error| error.to_string())
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let failed = !matches!(receiver.await, Ok(Ok(())));
@@ -759,5 +895,119 @@ fn edited_subject(stored: Option<String>, edited: Option<&str>) -> Option<String
     match edited {
         Some(subject) => Some(subject.trim().to_owned()).filter(|subject| !subject.is_empty()),
         None => stored,
+    }
+}
+
+/// Whether a right-click on `clicked` drops the composer's quote instead of quoting it: only when that very
+/// message is quoted and no edit is in progress.
+fn right_click_drops_quote(quoted: Option<&str>, editing: bool, clicked: &str) -> bool {
+    !editing && quoted == Some(clicked)
+}
+
+type SendResult = Result<teams_core::Result<Delivered>, tokio::sync::oneshot::error::RecvError>;
+
+/// Hands the result to the conversation, or settles the outbox row itself when the conversation is
+/// gone: on Linux closing into the tray drops the window, and a reply still on its way would
+/// otherwise leave the row sending, shown again as unsent next to the delivered message.
+fn settle_send(
+    this: &WeakEntity<ConversationView>,
+    app: &Entity<AppState>,
+    id: &str,
+    conversation_id: String,
+    result: SendResult,
+    cx: &mut AsyncWindowContext,
+) {
+    let mut result = Some(result);
+    let handed = this.update(cx, |this, cx| {
+        if let Some(result) = result.take() {
+            this.finish_send(id, result, cx);
+        }
+    });
+    let Some(result) = result.filter(|_| handed.is_err()) else {
+        return;
+    };
+    settle_outbox_row(app, id, conversation_id, result, cx);
+}
+
+fn settle_outbox_row(
+    app: &Entity<AppState>,
+    id: &str,
+    conversation_id: String,
+    result: SendResult,
+    cx: &mut impl AppContext,
+) {
+    app.update(cx, |state, cx| {
+        match result {
+            Ok(Ok(_)) => state.store.delete_outbox(id).ok(),
+            Ok(Err(error)) => state
+                .store
+                .mark_outbox_failed(id, &short_error(&error))
+                .ok(),
+            Err(error) => state
+                .store
+                .mark_outbox_failed(id, &short_error(&error))
+                .ok(),
+        };
+        state.outbox_changed(conversation_id, cx);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::{OutboxRecord, OutboxState, OutboxTarget, Store};
+
+    use super::{Delivered, right_click_drops_quote, settle_outbox_row};
+    use crate::app_state::{AppState, Mode};
+
+    /// The conversation that sent it is gone: the reply still clears or fails the row, so it does
+    /// not come back as unsent next to the delivered message.
+    #[gpui_kit::test]
+    fn a_reply_settles_the_outbox_row_without_its_conversation(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let row = |id: &str| OutboxRecord {
+            id: id.to_owned(),
+            conversation_id: "19:chat".to_owned(),
+            target: OutboxTarget::Flat,
+            thread_root_id: None,
+            payload: "{}".to_owned(),
+            images: Vec::new(),
+            state: OutboxState::Sending,
+            last_error: None,
+            created_at: Utc::now(),
+        };
+        store.put_outbox(&row("sent")).unwrap();
+        store.put_outbox(&row("refused")).unwrap();
+        let app = cx.new(|_| AppState::new(store.clone(), Mode::default()));
+        let delivered = Ok(Ok(Delivered::Complete { message_id: None }));
+        settle_outbox_row(&app, "sent", "19:chat".to_owned(), delivered, cx);
+        let refused = Ok(Err(teams_core::Error::Unsupported("refused")));
+        settle_outbox_row(&app, "refused", "19:chat".to_owned(), refused, cx);
+        let left = store.outbox_for_conversation("19:chat").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].id.as_str(), left[0].state),
+            ("refused", OutboxState::Failed)
+        );
+    }
+
+    #[test]
+    fn right_click_on_the_quoted_message_drops_the_quote() {
+        assert!(right_click_drops_quote(Some("a"), false, "a"));
+    }
+
+    #[test]
+    fn right_click_on_another_message_or_without_a_quote_quotes_it() {
+        assert!(!right_click_drops_quote(Some("a"), false, "b"));
+        assert!(!right_click_drops_quote(None, false, "a"));
+    }
+
+    #[test]
+    fn right_click_during_an_edit_always_quotes() {
+        assert!(!right_click_drops_quote(Some("a"), true, "a"));
+        assert!(!right_click_drops_quote(None, true, "a"));
     }
 }

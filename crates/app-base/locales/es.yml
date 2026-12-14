@@ -92,7 +92,6 @@ settings:
     language: IDIOMA
     regional_format: FORMATO REGIONAL
     theme: TEMA
-    app_icon: ICONO DE LA APLICACIÓN
     appearance_and_sound: APARIENCIA Y SONIDO
     sound: SONIDO
   calendar:
@@ -184,6 +183,8 @@ settings:
   general:
     auto_start: Iniciar Teams automáticamente
     open_in_background: Abrir la aplicación en segundo plano
+    reopen_last_view: "Continuar donde lo dejaste"
+    reopen_last_view_detail: "Abre el último chat, canal o vista al iniciar la aplicación. Si se desactiva, se inicia en Chat. Se aplica solo a esta organización"
     show_in_tray: Mostrar el icono en la bandeja
     show_in_tray_detail: En la barra de menús de macOS o en la bandeja del sistema. Sin el icono, cerrar la ventana sale de la aplicación
     close_to_tray: Al cerrar, mantener la aplicación en ejecución
@@ -237,9 +238,6 @@ settings:
     theme_light: Claro
     theme_dark: Oscuro
     theme_high_contrast: Contraste alto
-    app_icon: Icono de la aplicación
-    app_icon_detail_windows: Se muestra en la barra de título, la barra de tareas y la bandeja. Los accesos directos anclados conservan el icono del .exe
-    app_icon_detail: Se muestra en la barra de título, la barra de tareas y la bandeja
     language:
       title: Idioma
       detail: Idioma de Rusty Teams y de los controles
@@ -309,6 +307,14 @@ app_menu:
   help: "Ayuda de %{app}"
   collect_support_files: Recopilar archivos de soporte
   check_for_updates: Buscar actualizaciones…
+sign_out:
+  title: "¿Cerrar sesión?"
+  body: "%{app} se reinicia y elimina esta cuenta de este dispositivo: el inicio de sesión, los chats en caché, los borradores y la configuración de la aplicación. Tus chats permanecen en Teams."
+  in_call: "Sigues en una llamada. Al cerrar sesión se colgará."
+  demo: "No se puede cerrar sesión en el modo de demostración."
+  custom_session: "No se puede cerrar sesión cuando la aplicación se ejecuta con --database o --endpoint."
+  incomplete: "No se pudo cerrar sesión. Reinicia la aplicación para volver a intentarlo."
+  given_up: "No se pudo cerrar sesión. Vuelve a cerrar sesión para eliminar lo que queda."
 quit:
   title: "¿Salir de %{app}?"
   body: Sigues en una llamada. Salir cuelga.
@@ -536,7 +542,6 @@ calendar:
     teams_meeting: Reunión de Microsoft Teams
     google_meet: Google Meet
     series: Serie
-    invited_you: "%{name} te ha invitado."
     accepted: Aceptada
     declined: Rechazada
     tentative: Provisional
@@ -641,6 +646,14 @@ agents:
     start: Iniciar
     message_placeholder: Escribe el mensaje que se enviará
     chat_invisible: Los agentes aún no pueden ver este chat.
+    extra_placeholder: "p. ej., solo el backend, abrir un PR al terminar"
+    action_default: valor predeterminado de la acción
+    from_session: de la sesión
+    other_distro: Esa carpeta está en otra distribución de WSL que el agente
+  panel:
+    empty: Aún no hay ejecuciones de agentes. Pasa el cursor sobre un mensaje y haz clic en el botón del robot.
+    running: En curso
+    show: Mostrar
   settings:
     note: Los agentes reciben el mensaje, quién lo envió y hasta 20 mensajes anteriores. No se envía nada a Teams sin ti.
     on_this_computer: EN ESTE EQUIPO
@@ -654,6 +667,9 @@ agents:
     new_action: Nueva acción
     custom_agent: Agente personalizado
     unknown_agent: Agente desconocido
+  toast:
+    open_chat: Abrir chat
+    review: Revisar
 auth:
   sign_in: Iniciar sesión
   splash:
@@ -684,6 +700,8 @@ shell:
 status_menu:
   guest_org: "%{name} (Invitado)"
   view_account: Ver cuenta
+  sign_out: "Cerrar sesión"
+  switch_account: "Cambiar de cuenta"
   set_status_message: Establecer mensaje de estado
   resume_notifications: Reanudar notificaciones
   chat_list: Lista de chats

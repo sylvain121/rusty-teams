@@ -140,6 +140,7 @@ pub struct Directory {
     pub presence_pending: HashSet<String>,
     pub images: HashMap<String, ImageEntry>,
     pub images_requested: HashSet<String>,
+    pub(crate) image_prefetch: Option<String>,
     pub images_failed: HashMap<String, Instant>,
     pub avatars_failed: HashMap<String, Instant>,
     /// People of other organizations, with their organization's name when known.
@@ -194,16 +195,46 @@ impl Directory {
         );
     }
 
+    fn image_in_cooldown(&self, key: &str) -> bool {
+        self.images_failed
+            .get(key)
+            .is_some_and(|failed| failed.elapsed() < IMAGE_RETRY_AFTER)
+    }
+
+    pub fn next_image_prefetch(
+        &mut self,
+        images: &mut impl Iterator<Item = teams_core::ImageRef>,
+        cached: impl Fn(&teams_core::ImageRef) -> bool,
+    ) -> Option<teams_core::ImageRef> {
+        if self.image_prefetch.is_some() {
+            return None;
+        }
+        let image = images.find(|image| {
+            !self.images_requested.contains(&image.url)
+                && !self.image_in_cooldown(&image.url)
+                && !cached(image)
+        })?;
+        self.image_prefetch = Some(image.url.clone());
+        Some(image)
+    }
+
+    /// Only a view that joined this fetch should see a failure or load the cached result.
+    pub fn finish_image_prefetch(&mut self, key: &str, succeeded: bool) -> bool {
+        self.image_prefetch = None;
+        let wanted = !self.images.contains_key(key) && self.images_requested.remove(key);
+        if wanted && !succeeded {
+            self.mark_image_failed(key);
+        }
+        wanted
+    }
+
     pub fn images_to_request(&mut self, keys: impl IntoIterator<Item = String>) -> Vec<String> {
         keys.into_iter()
             .filter(|key| {
-                let failed_recently = self
-                    .images_failed
-                    .get(key)
-                    .is_some_and(|failed| failed.elapsed() < IMAGE_RETRY_AFTER);
                 !self.images.contains_key(key)
-                    && !failed_recently
+                    && !self.image_in_cooldown(key)
                     && self.images_requested.insert(key.clone())
+                    && self.image_prefetch.as_ref() != Some(key)
             })
             .collect()
     }
@@ -437,11 +468,11 @@ impl Directory {
         let favorites = self.favorites().map(|folder| {
             let name = folder.name.trim();
             let name = if name.is_empty() {
-                crate::sidebar_model::FAVORITES_FALLBACK_NAME
+                crate::sidebar_model::favorites_fallback_name()
             } else {
-                name
+                name.to_owned()
             };
-            (folder.id.clone(), name.to_owned())
+            (folder.id.clone(), name)
         });
         favorites
             .into_iter()
@@ -744,6 +775,46 @@ pub fn fetch_image(engine: &Arc<Engine>, image: teams_core::ImageRef) -> Done {
     run(async move { engine.fetch_image(&image).await.map(|_| ()) })
 }
 
+/// A card image as the engine fetches it: keyed by its URL.
+pub fn card_image(url: &str) -> teams_core::ImageRef {
+    teams_core::ImageRef {
+        id: format!("card-{url}"),
+        url: url.to_owned(),
+        width: None,
+        height: None,
+        alt: None,
+    }
+}
+
+/// Public https card images: the engine fetches them without a token, so their size is known and the
+/// row is measured again once they are in (a picture without a height would otherwise keep the strip's).
+pub fn public_card_images(
+    cards: &[teams_core::AdaptiveCard],
+) -> impl Iterator<Item = teams_core::ImageRef> + '_ {
+    cards
+        .iter()
+        .flat_map(teams_core::AdaptiveCard::image_urls)
+        .filter(|url| url.starts_with("https://") && !teams_core::is_account_image_url(url))
+        .map(card_image)
+}
+
+/// Card images behind the Teams URL proxy or AMS: they need the account's token, so the engine fetches them.
+pub fn account_card_images(
+    cards: &[teams_core::AdaptiveCard],
+) -> impl Iterator<Item = teams_core::ImageRef> + '_ {
+    cards
+        .iter()
+        .flat_map(teams_core::AdaptiveCard::image_urls)
+        .filter(|url| teams_core::is_account_image_url(url))
+        .map(card_image)
+}
+
+/// A public picture fetched without the account's token, so its size is known before it is drawn.
+pub fn fetch_public_image(engine: &Arc<Engine>, image: teams_core::ImageRef) -> Done {
+    let engine = engine.clone();
+    run(async move { engine.fetch_public_image(&image).await.map(|_| ()) })
+}
+
 /// A public Teams emoticon image for the demo, saved in the user's cache folder; `None` when it cannot
 /// be fetched (offline).
 pub async fn download_demo_emoticon(url: String) -> Option<std::path::PathBuf> {
@@ -765,7 +836,8 @@ pub async fn download_demo_emoticon(url: String) -> Option<std::path::PathBuf> {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
     // The user's own cache folder, not the shared temp folder another user could plant files in.
-    let folder = store::account::project_dirs()?
+    let folder = store::account::process()
+        .dirs()?
         .cache_dir()
         .join("demo-emoticons");
     std::fs::create_dir_all(&folder).ok()?;
@@ -826,6 +898,42 @@ pub fn remove_from_folder(engine: &Arc<Engine>, conversation_id: &str, folder_id
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_https_card_images_are_requested_apart_from_account_ones() {
+        let proxied = "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fforms.example.com%2Fbar.png&v=1";
+        let card = teams_core::AdaptiveCard::parse(
+            &serde_json::json!({"body": [
+                {"type": "Image", "url": proxied},
+                {"type": "Image", "url": "https://img.example/public.png"},
+                {"type": "Image", "url": "http://img.example/plain.png"},
+                {"type": "Image", "url": "data:image/png;base64,AAAA"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let requested: Vec<String> = public_card_images(&[card]).map(|image| image.url).collect();
+        assert_eq!(requested, ["https://img.example/public.png"]);
+    }
+
+    #[test]
+    fn only_card_images_behind_the_proxy_or_ams_are_requested() {
+        let proxied = "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fforms.example.com%2Fbar.png&v=1";
+        let ams = "https://eu-api.asm.skype.com/v1/objects/0-example/views/imgo";
+        let card = teams_core::AdaptiveCard::parse(
+            &serde_json::json!({"body": [
+                {"type": "Image", "url": proxied},
+                {"type": "Image", "url": "https://img.example/public.png"},
+                {"type": "Container", "items": [{"type": "Image", "url": ams}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let requested: Vec<String> = account_card_images(&[card])
+            .map(|image| image.url)
+            .collect();
+        assert_eq!(requested, [proxied, ams]);
+    }
 
     #[test]
     fn an_address_is_looked_up_once_whatever_its_case() {
@@ -1089,6 +1197,67 @@ mod tests {
         assert!(directory.image_failed("a"));
         directory.set_image("a", Path::new("a.png"));
         assert!(!directory.image_failed("a"));
+    }
+
+    #[test]
+    fn arrival_previews_reserve_one_background_slot_and_honor_foreground_demand() {
+        let mut directory = Directory::default();
+        let image = |key: &str| teams_core::ImageRef {
+            id: key.into(),
+            url: key.into(),
+            height: None,
+            width: None,
+            alt: None,
+        };
+        let mut arrivals = [image("cached"), image("first"), image("second")].into_iter();
+        assert_eq!(
+            directory
+                .next_image_prefetch(&mut arrivals, |i| i.url == "cached")
+                .unwrap()
+                .url,
+            "first"
+        );
+        assert!(
+            directory
+                .next_image_prefetch(&mut [image("burst")].into_iter(), |_| false)
+                .is_none()
+        );
+        assert_eq!(
+            directory.images_to_request(["first", "visible"].map(String::from)),
+            ["visible"]
+        );
+        // The visible request shares this failure and its cooldown.
+        assert!(directory.finish_image_prefetch("first", false));
+        assert!(directory.image_failed("first"));
+        assert!(
+            directory
+                .next_image_prefetch(&mut [image("first")].into_iter(), |_| false)
+                .is_none()
+        );
+        assert!(directory.images_to_request(["first".to_owned()]).is_empty());
+        assert_eq!(
+            directory
+                .next_image_prefetch(&mut arrivals, |_| false)
+                .unwrap()
+                .url,
+            "second"
+        );
+        // An unopened preview stays disk-only. After eviction its first visible request can fetch it again.
+        assert!(!directory.finish_image_prefetch("second", true));
+        assert!(!directory.images_requested.contains("second"));
+        assert_eq!(
+            directory.images_to_request(["second".to_owned()]),
+            ["second"]
+        );
+        // A hidden failure never puts a later foreground request on cooldown.
+        directory
+            .next_image_prefetch(&mut [image("hidden")].into_iter(), |_| false)
+            .unwrap();
+        assert!(!directory.finish_image_prefetch("hidden", false));
+        assert_eq!(
+            directory.images_to_request(["hidden".to_owned()]),
+            ["hidden"]
+        );
     }
 
     #[test]

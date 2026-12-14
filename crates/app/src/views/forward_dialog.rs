@@ -18,6 +18,7 @@ use crate::message_actions::{ForwardItem, ForwardSource};
 use crate::notice::short_error;
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
+use crate::window_corners::WindowCorners as _;
 
 const MAX_RESULTS: usize = 8;
 const CARD_WIDTH: f32 = 480.;
@@ -474,7 +475,7 @@ fn preview_quote(item: &ForwardItem, lines: usize) -> Div {
 }
 
 impl Render for ForwardDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = can_forward(self.target.as_ref(), self.sending);
         div()
             .id("forward-layer")
@@ -488,6 +489,7 @@ impl Render for ForwardDialog {
             .child(
                 div()
                     .id("forward-backdrop")
+                    .window_corners(window, cx)
                     .absolute()
                     .top_0()
                     .left_0()

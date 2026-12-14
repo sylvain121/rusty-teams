@@ -385,16 +385,18 @@ pub(super) fn tell_bound_share(
     if !local_video.share_live() {
         return;
     }
-    let mid = local_video
-        .share_mid()
-        .unwrap_or_else(|| SHARE_MID.to_owned());
     tell_media_descriptions(
         remote,
         links,
-        MediaDescription::share_line(mid, true),
+        mixer_share_description(local_video),
         request_id,
         timeline,
     );
+}
+
+pub(super) fn mixer_share_description(video: &LocalVideo) -> MediaDescription {
+    let mid = video.share_mid().unwrap_or_else(|| SHARE_MID.to_owned());
+    MediaDescription::share_line(mid, video.share_live())
 }
 
 pub(super) async fn camera_devices(mode: VideoMode) -> Vec<CameraDevice> {
@@ -580,11 +582,21 @@ fn reusable_presentation_line(
     direct_camera_mid: Option<&str>,
     local_camera_mid: Option<&str>,
 ) -> Option<RtpTransceiver> {
-    let [mid] = plan.screen_share_mids.as_slice() else {
-        return None;
-    };
-    if direct_camera_mid == Some(mid.as_str())
-        || local_camera_mid == Some(mid.as_str())
+    let remote_description = peer.current_remote_description()?;
+    let remote = crate::sdp::parse(&remote_description.to_string()).ok()?;
+    // The plan also remembers earlier mids that Teams has since retired.
+    let mut shares = remote.media.iter().filter(|media| {
+        media.kind == "video"
+            && media.port != "0"
+            && media
+                .mid()
+                .is_some_and(|mid| plan.screen_share_mids.iter().any(|known| known == mid))
+    });
+    let media = shares.next()?;
+    let mid = media.mid()?;
+    if shares.next().is_some()
+        || direct_camera_mid == Some(mid)
+        || local_camera_mid == Some(mid)
         || plan
             .fold_groups
             .iter()
@@ -592,21 +604,17 @@ fn reusable_presentation_line(
     {
         return None;
     }
-    let remote_description = peer.current_remote_description()?;
-    let remote = crate::sdp::parse(&remote_description.to_string()).ok()?;
-    if !remote.media.iter().any(|media| {
-        media.kind == "video"
-            && media.mid() == Some(mid.as_str())
-            && media.port != "0"
-            && media.direction() == Some("inactive")
-    }) {
-        return None;
-    }
     let transceiver = peer_transceiver(peer, mid)?;
-    (matches!(
-        transceiver.direction(),
-        RtpTransceiverDirection::Inactive | RtpTransceiverDirection::RecvOnly
-    ) && transceiver.current_direction() == Some(RtpTransceiverDirection::Inactive))
+    use RtpTransceiverDirection::{Inactive, RecvOnly};
+    matches!(
+        (
+            media.direction(),
+            transceiver.direction(),
+            transceiver.current_direction()
+        ),
+        (Some("inactive"), Inactive | RecvOnly, Some(Inactive))
+            | (Some("sendonly"), RecvOnly, Some(RecvOnly))
+    )
     .then_some(transceiver)
 }
 
@@ -692,6 +700,134 @@ pub(super) fn drop_camera_preview(local_video: &mut LocalVideo, control: &CallCo
     }
 }
 
+/// How long a camera pick waits for the camera list before it restarts
+/// the capture. The call loop waits that long at most.
+pub(super) const CAMERA_PICK_LIST_LIMIT: Duration = Duration::from_secs(1);
+
+/// The camera list from `list`, run off the call loop's thread. `None` if
+/// it takes longer than `limit`, as with a driver that hangs, or fails.
+pub(super) async fn cameras_within(
+    list: impl FnOnce() -> Vec<CameraDevice> + Send + 'static,
+    limit: Duration,
+) -> Option<Vec<CameraDevice>> {
+    timeout(limit, tokio::task::spawn_blocking(list))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Whether a pick of `choice` keeps the running camera. Without a camera
+/// list in time it does not: the capture restarts, which lists the cameras
+/// on its own thread.
+pub(super) async fn camera_kept_for(
+    local_video: &LocalVideo,
+    choice: &DeviceChoice,
+    list: impl FnOnce() -> Vec<CameraDevice> + Send + 'static,
+    limit: Duration,
+) -> bool {
+    let cameras = if local_video.camera_list_needed_for(choice) {
+        match cameras_within(list, limit).await {
+            Some(cameras) => cameras,
+            None => return false,
+        }
+    } else {
+        Vec::new()
+    };
+    local_video.keeps_camera_for(choice, cameras)
+}
+
+/// Switch a running camera or preview to `choice`. If that fails at once,
+/// the camera goes off like an undone change, with the reason in the report.
+pub(super) async fn select_camera(
+    local_video: &mut LocalVideo,
+    choice: &DeviceChoice,
+    control: &CallControl,
+) {
+    if camera_kept_for(local_video, choice, list_cameras, CAMERA_PICK_LIST_LIMIT).await {
+        return;
+    }
+    let was_sending = local_video.camera_on();
+    let switched = if local_video.camera_previewing() {
+        local_video.preview_camera(choice)
+    } else if local_video.camera_on() {
+        local_video.start_camera(choice)
+    } else {
+        return;
+    };
+    let Err(error) = switched else {
+        return;
+    };
+    if local_video.camera_on() || local_video.camera_previewing() {
+        // Nothing was replaced, e.g. while a peer escalation holds no video
+        // lines: the running camera stays, as before.
+        control.send(CallUpdate::Notice(notice_with_detail(
+            CAMERA_START_NOTICE,
+            error,
+        )));
+    } else {
+        camera_switch_failed(local_video, control, &error.to_string(), was_sending);
+    }
+}
+
+/// Stop the camera at once and show it off. A camera that was being sent
+/// (`was_sending`) also takes the normal off path through the call loop, so
+/// the server or the peer learns that the camera line is off, as when a
+/// capture fails later.
+pub(super) fn camera_switch_failed(
+    local_video: &mut LocalVideo,
+    control: &CallControl,
+    reason: &str,
+    was_sending: bool,
+) {
+    local_video.camera_failed(reason);
+    control.send(CallUpdate::Notice(notice_with_detail(
+        CAMERA_START_NOTICE,
+        reason,
+    )));
+    control.send(CallUpdate::Camera(false));
+    if was_sending {
+        let _ = control.command_sender().send(CallCommand::SetCamera(false));
+    }
+}
+
+pub(super) fn stop_unanswered_share(local_video: &mut LocalVideo) {
+    local_video.stop_share();
+    local_video.forget_stopped_share_line();
+}
+
+pub(super) fn stop_removed_share(video: &mut LocalVideo) -> Option<String> {
+    if video.share_live() && !video.has_share_line() {
+        stop_unanswered_share(video);
+        return Some(SHARE_REFUSED_NOTICE.into());
+    }
+    None
+}
+
+pub(super) fn finish_share_answer(
+    video: &mut LocalVideo,
+    change: &Change,
+    from_mixer: bool,
+    timeline: &Timeline,
+) -> Option<String> {
+    if !from_mixer && let Some(notice) = stop_removed_share(video) {
+        return Some(notice);
+    }
+    let notice = if *change == Change::Share(true) && !from_mixer && !video.share_sending() {
+        SHARE_REFUSED_NOTICE.into()
+    } else if let Err(error) = video.apply_pending_share_parameters() {
+        timeline.record("share parameters failed", error.to_string());
+        if !video.share_live() {
+            return None;
+        }
+        // The answer was the retry. Meeting shares need not negotiate another offer.
+        notice_with_detail(SHARING_START_NOTICE, error)
+    } else {
+        return None;
+    };
+    stop_unanswered_share(video);
+    Some(notice)
+}
+
 pub(super) fn undo_change(change: Change, local_video: &mut LocalVideo, control: &CallControl) {
     match change {
         Change::Camera(true) => {
@@ -700,7 +836,7 @@ pub(super) fn undo_change(change: Change, local_video: &mut LocalVideo, control:
         }
         Change::Camera(false) => control.send(CallUpdate::Camera(false)),
         Change::Share(true) => {
-            local_video.stop_share();
+            stop_unanswered_share(local_video);
             clear_share(control);
             control.send(CallUpdate::Notice(notice_with_detail(
                 SHARING_START_NOTICE,
@@ -708,7 +844,9 @@ pub(super) fn undo_change(change: Change, local_video: &mut LocalVideo, control:
             )));
         }
         Change::Share(false) | Change::IceRestart => {}
-        Change::Hold(_) => control.send(CallUpdate::Notice(HOLD_CHANGE_FAILED_NOTICE.into())),
+        Change::Hold { .. } | Change::Resume => {
+            control.send(CallUpdate::Notice(HOLD_CHANGE_FAILED_NOTICE.into()))
+        }
     }
 }
 

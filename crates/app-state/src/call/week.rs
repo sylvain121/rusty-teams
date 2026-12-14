@@ -1,7 +1,7 @@
 use std::time::Instant;
 
-use chatsvc::{Calendar, CalendarEvent, CalendarSource, ResponseType, ShowAs};
-use chrono::{Duration, FixedOffset, Local, NaiveDate, Offset, Weekday};
+use chatsvc::{Calendar, CalendarEvent, CalendarSource, EventAttendee, ResponseType, ShowAs};
+use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, Offset, Utc, Weekday};
 use gpui_kit::Context;
 
 use super::agenda::demo_events;
@@ -13,6 +13,8 @@ use super::week_grid::{
 use crate::app_state::AppState;
 
 pub const CALENDAR_LOAD_FAILURE: &str = "We couldn't load your calendar.";
+const CACHE_KEEP_DAYS: i64 = 90;
+const CACHE_KEEP_AHEAD_DAYS: i64 = 365;
 
 /// One calendar source that did not load for the visible range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub struct CalendarWeek {
     /// A load was asked for before the session existed; run it once it does.
     pending: bool,
     request: u64,
+    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub(crate) from_cache: bool,
 }
 
 impl CalendarWeek {
@@ -238,6 +242,13 @@ impl AppState {
             self.calendar_changed(cx);
             return;
         }
+        if self.calendar_week.range != Some((from, to)) {
+            self.calendar_week.range = Some((from, to));
+            self.calendar_week.events = cached_events(&self.store, from, to);
+            self.calendar_week.from_cache = true;
+            self.calendar_week.failures.clear();
+            self.calendar_changed(cx);
+        }
         // Grid load needs only the signed-in session, never the calling engine.
         let Some(engine) = self.engine.clone() else {
             self.calendar_week.pending = true;
@@ -247,6 +258,7 @@ impl AppState {
         let request = self.calendar_week.request;
         self.calendar_week.loading = true;
         self.calendar_changed(cx);
+        let teams_account = self.account.clone();
         let store = self.store.clone();
         let receiver = crate::runtime::spawn(async move {
             let started = Instant::now();
@@ -274,6 +286,7 @@ impl AppState {
             let mut google_count = None;
             if accounts.has_google() {
                 match crate::google_calendar_sync::fetch_google_events(
+                    &teams_account,
                     &store,
                     &mut fetched_accounts,
                     from,
@@ -377,6 +390,8 @@ impl AppState {
                 retain_peek_details(&previous, &mut events);
                 state.calendar_week.events = events;
                 state.calendar_week.failures = failures;
+                state.calendar_week.from_cache = false;
+                state.save_calendar_cache();
                 // The header date changes even when the events do not.
                 state.calendar_changed(cx);
             })
@@ -384,6 +399,91 @@ impl AppState {
         })
         .detach();
     }
+}
+
+fn cached_events(
+    store: &store::Store,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Vec<CalendarEvent> {
+    let payloads = match store.cached_calendar_events(from, to) {
+        Ok(payloads) => payloads,
+        Err(error) => {
+            log::warn!("calendar cache not read: {error}");
+            return Vec::new();
+        }
+    };
+    let events: Vec<CalendarEvent> = payloads
+        .iter()
+        .filter_map(|payload| serde_json::from_str(payload).ok())
+        .collect();
+    if events.len() < payloads.len() {
+        log::warn!(
+            "calendar cache: {} of {} events unreadable",
+            payloads.len() - events.len(),
+            payloads.len()
+        );
+    }
+    events
+}
+
+impl AppState {
+    pub(crate) fn save_calendar_cache(&self) {
+        let Some((from, to)) = self.calendar_week.range else {
+            return;
+        };
+        if self.mode.demo {
+            return;
+        }
+        let store = self.store.clone();
+        let events = self.calendar_week.events.clone();
+        drop(crate::runtime::spawn(async move {
+            save_cached_events(&store, from, to, &events);
+        }));
+    }
+
+    pub(crate) fn forget_calendar_cache(&mut self) {
+        if let Err(error) = self.store.clear_calendar_events() {
+            log::warn!("calendar cache not cleared: {error}");
+        }
+    }
+}
+
+fn save_cached_events(
+    store: &store::Store,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    events: &[CalendarEvent],
+) {
+    let rows: Vec<store::CachedCalendarEvent> = events
+        .iter()
+        .filter_map(|event| {
+            Some(store::CachedCalendarEvent {
+                key: cache_key(event),
+                start: event.start,
+                end: event.end,
+                payload: serde_json::to_string(event).ok()?,
+            })
+        })
+        .collect();
+    let now = Utc::now();
+    let keep = (
+        now - Duration::days(CACHE_KEEP_DAYS),
+        now + Duration::days(CACHE_KEEP_AHEAD_DAYS),
+    );
+    if let Err(error) = store.replace_calendar_events(from, to, &rows, keep) {
+        log::warn!("calendar cache not saved: {error}");
+    }
+}
+
+fn cache_key(event: &CalendarEvent) -> String {
+    format!(
+        "{}:{}:{}@{}",
+        event.source.label(),
+        event.account_id.as_deref().unwrap_or_default(),
+        event.object_id,
+        event.start.timestamp()
+    )
 }
 
 /// A source that failed keeps its previous events on screen instead of blanking the week.
@@ -598,7 +698,61 @@ fn demo_week(monday: NaiveDate, offset: FixedOffset) -> Vec<CalendarEvent> {
                 ..Default::default()
             }
         })
+        .map(|mut event| {
+            if event.subject == "1:1 Jonas" {
+                with_demo_details(&mut event);
+            }
+            event
+        })
+        .chain(demo_all_day(monday, offset))
         .collect()
+}
+
+/// All-day events for the demo: one runs Thursday to the next Monday, so it crosses into the
+/// next week row of the month view; one is a single day.
+fn demo_all_day(monday: NaiveDate, offset: FixedOffset) -> Vec<CalendarEvent> {
+    let all_day = |id: &str, subject: &str, first: i64, days: i64, show_as: ShowAs| CalendarEvent {
+        object_id: format!("demo-week-{id}"),
+        subject: subject.to_owned(),
+        start: local_midnight(monday + Duration::days(first), offset),
+        end: local_midnight(monday + Duration::days(first + days), offset),
+        all_day: true,
+        show_as,
+        // Own entries: no Accept or Decline offered on them.
+        response: ResponseType::Organizer,
+        ..Default::default()
+    };
+    vec![
+        all_day("offsite", "Team offsite", 3, 5, ShowAs::WorkingElsewhere),
+        all_day("away", "Lena Brandt away", 1, 1, ShowAs::OutOfOffice),
+    ]
+}
+
+/// One demo meeting with the roster and description a real invite has, for the details view.
+fn with_demo_details(event: &mut CalendarEvent) {
+    let attendee = |name: &str, response: ResponseType, required: bool| EventAttendee {
+        name: name.to_owned(),
+        address: None,
+        response,
+        required,
+    };
+    event.attendees = vec![
+        attendee("Jonas Ortega", ResponseType::Organizer, true),
+        attendee(crate::demo::DEMO_USER_NAME, ResponseType::Accepted, true),
+        attendee("Mara Lindqvist", ResponseType::Accepted, true),
+        attendee("Priya Nair", ResponseType::Accepted, true),
+        attendee("Lea Schneider", ResponseType::NotResponded, true),
+        attendee("Lena Brandt", ResponseType::NotResponded, false),
+    ];
+    event.location = Some("Microsoft Teams meeting".to_owned());
+    event.body_html = Some(
+        "<p>Release 42 follow-up and the hiring plan.</p>\
+         <p>________________________________________________________________________________</p>\
+         <p><b>Microsoft Teams meeting</b></p>\
+         <p><span style=\"font-size:24px\">Join: <a href=\"https://teams.microsoft.com/meet/1234567890123?p=demoDemoDemoDemoDemoDemoDemoDemo\">https://teams.microsoft.com/meet/1234567890123?p=demoDemoDemoDemoDemoDemoDemoDemo</a></span></p>\
+         <p>Meeting ID: 123 456 789 0<br>Passcode: demo</p>"
+            .to_owned(),
+    );
 }
 
 #[cfg(test)]
@@ -610,7 +764,10 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use store::Store;
 
-    use super::{CalendarLoadFailure, keep_failed_sources, load_summary};
+    use super::{
+        CalendarLoadFailure, cached_events, dates_range, keep_failed_sources, load_summary,
+        save_cached_events,
+    };
     use crate::app_state::{AppState, Mode};
 
     fn event(id: &str, source: CalendarSource, hour: u32) -> CalendarEvent {
@@ -638,6 +795,38 @@ mod tests {
                 assert!(!state.calendar_week.take_pending());
             })
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_calendar_opens_with_the_cached_week_before_the_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                let offset = chrono::Local::now().offset().fix();
+                let (from, to) = dates_range(&state.calendar_dates(), offset);
+                let mut cached = event("standup", CalendarSource::Outlook, 9);
+                cached.start = from + chrono::Duration::hours(9);
+                cached.end = cached.start + chrono::Duration::minutes(15);
+                save_cached_events(&store, from, to, std::slice::from_ref(&cached));
+                state.open_calendar(cx);
+                assert_eq!(state.calendar_week.events, vec![cached]);
+                assert!(state.calendar_week.from_cache);
+            })
+        });
+    }
+
+    #[test]
+    fn a_saved_range_replaces_what_was_cached_for_it() {
+        let store = Store::open_in_memory().unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 11, 16, 0, 0, 0).unwrap();
+        let to = from + chrono::Duration::days(7);
+        let outlook = event("outlook", CalendarSource::Outlook, 9);
+        let google = event("google", CalendarSource::Google, 10);
+        save_cached_events(&store, from, to, &[outlook, google.clone()]);
+        save_cached_events(&store, from, to, std::slice::from_ref(&google));
+        assert_eq!(cached_events(&store, from, to), vec![google]);
     }
 
     #[gpui_kit::test]

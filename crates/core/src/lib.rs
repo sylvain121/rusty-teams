@@ -48,6 +48,7 @@ mod link_sync;
 mod links;
 mod mapping;
 mod markdown;
+mod markdown_preview;
 mod meeting_join;
 mod mentions;
 mod message_actions;
@@ -91,7 +92,10 @@ pub use announcement::{
     ANNOUNCEMENT_APP_ID, ANNOUNCEMENT_BANNER_TYPE, AnnouncementBanner, BannerBackground,
     TeamsBannerImage, teams_theme,
 };
-pub use avatars::{Avatar, chat_picture_key, team_avatar_key};
+pub use avatars::{
+    Avatar, GroupPicture, MAX_GROUP_PICTURE_BYTES, chat_picture_key, prepare_group_picture,
+    team_avatar_key,
+};
 pub use call_event::{
     CallEvent, CallPhase, CallType, Recording, call_event, format_duration, parse_duration_seconds,
 };
@@ -146,8 +150,8 @@ pub use default_reactions::{
 pub use download::LibraryFile;
 pub use draft::{
     CODE_HEADER_MARK, Draft, DraftLine, Edit, FormatState, INDENT_PIXELS, LineKind, MAX_DEPTH,
-    MAX_INDENT, Mark, MarkKind, OBJECT_MARK, RULE_MARK, SizeStep, TypingStyle, changed_span,
-    has_markdown, link_url, map_offset, reverse_edits,
+    MAX_INDENT, Mark, MarkKind, OBJECT_MARK, PastedHtml, RULE_MARK, SizeStep, TypingStyle,
+    changed_span, has_markdown, link_url, map_offset, reverse_edits,
 };
 pub use emoticon_tags::{EmoticonTag, emoticon_tags};
 pub use engine::{Delta, Me, SidebarSummary, SyncConfig, SyncEngine};
@@ -166,11 +170,12 @@ pub use graph::{
     CloudFile, DriveEntry, DriveFolder, FileReference, HostedImage, KeptAttachment, MentionTarget,
     MessageExtras, QuickSite, Recipient, SharedFile, UploadedFile,
 };
-pub use images::StoredImage;
+pub use images::{StoredImage, data_url_image, is_account_image_url};
 pub use jumbo::{JumboEmoji, MAX_JUMBO_EMOJI, jumbo_emoji};
 pub use links::{LinkPreview, first_public_link, is_public_link, link_preview, public_links};
 pub use mapping::{chat_record, message_record};
 pub use markdown::{card_markdown_to_html, escape_html, markdown_to_html, plain_text_to_html};
+pub use markdown_preview::{PreviewPart, markdown_preview, preview_image_url};
 pub use meeting_join::{
     MeetingCode, MeetingLink, ThreadMeeting, find_meeting_link, meeting_code_from_id,
     meeting_link_in_html, parse_meeting_link,
@@ -190,15 +195,15 @@ pub use receipts::{ReceiptReader, ReceiptState};
 pub use remote::{ChatsPage, DeltaPage, Remote, RemotePage};
 pub use scheduled::NOTES_CHAT_ID;
 pub use skin_tone::{skin_tone, store_account_skin_tone};
-pub use spans::{CODE_BLOCK_ITEMTYPE, FontSize, Span, html_to_spans};
+pub use spans::{Align, CODE_BLOCK_ITEMTYPE, FontSize, Span, html_to_spans};
 pub use store::{ConversationHit, HIGHLIGHT_END, HIGHLIGHT_START, SearchHit};
 pub use stored::{
     AttachmentInfo, FileCard, FileKind, GroupMentionKind, ImageKind, ImageRef, MentionInfo,
     PROFILE_LINK_PREFIX, QuoteInfo, ReactionInfo, ReactionSummary, adaptive_cards, attachments,
     can_delete, can_edit, card_texts, copy_text, files, images, linked_message_spans,
     linked_message_spans_with, mentions, mentions_whole_chat, message_quote, message_spans,
-    quote_html, quotes, reaction_summaries, reactions, readable_text, translated_spans,
-    user_mention_inputs,
+    preview_language, quote_html, quotes, reaction_summaries, reactions, readable_text,
+    translated_spans, user_mention_inputs,
 };
 pub use table::{Cell, PICKER_COLUMNS, PICKER_ROWS, TABLE_MARK, Table, TableEdit};
 pub use team_admin::{MAX_CHANNEL_DESCRIPTION_LENGTH, MAX_CHANNEL_NAME_LENGTH};

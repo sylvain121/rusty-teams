@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::base::{
@@ -10,6 +9,7 @@ use gpui_kit::*;
 
 use super::blocks::{CODE_PADDING, EMOJI_PLACEHOLDER};
 use super::hooks::{open_link, open_profile_link};
+use super::link_menu::LinkContextMenu;
 use super::link_tooltip::LinkTooltip;
 
 /// No-break space: it stays on the last word's line (GPUI wraps it as glue), and Google Sans Flex has it,
@@ -65,7 +65,8 @@ pub struct SelectableRichText {
     styled_text: StyledText,
     links: Vec<(Range<usize>, String)>,
     pills: Vec<Pill>,
-    inline_images: Vec<(Range<usize>, PathBuf)>,
+    inline_images: Vec<(Range<usize>, Resource)>,
+    emoji_glyphs: Vec<Range<usize>>,
 }
 
 impl SelectableRichText {
@@ -82,6 +83,7 @@ impl SelectableRichText {
             links: Vec::new(),
             pills: Vec::new(),
             inline_images: Vec::new(),
+            emoji_glyphs: Vec::new(),
         }
     }
 
@@ -90,8 +92,16 @@ impl SelectableRichText {
         self
     }
 
-    pub fn inline_images(mut self, images: Vec<(Range<usize>, PathBuf)>) -> Self {
+    /// Pictures drawn over their text range: Teams' downloaded pictures and bundled ones.
+    pub fn inline_images(mut self, images: Vec<(Range<usize>, Resource)>) -> Self {
         self.inline_images = images;
+        self
+    }
+
+    /// Emoji drawn from `family` as large as an inline image, so they sit at the size of
+    /// Teams' pictures beside them. The caller hides their glyphs in the text.
+    pub fn emoji_glyphs(mut self, ranges: Vec<Range<usize>>) -> Self {
+        self.emoji_glyphs = ranges;
         self
     }
 
@@ -109,16 +119,18 @@ impl SelectableRichText {
     }
 }
 
+/// Paints each picture that has loaded and answers the ranges it covered.
 fn paint_inline_images(
-    images: &[(Range<usize>, PathBuf)],
+    images: &[(Range<usize>, Resource)],
     text: &str,
     layout: &TextLayout,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Vec<Range<usize>> {
+    let mut painted = Vec::new();
     let line_height = layout.line_height();
     let left = layout.bounds().left();
-    for (range, path) in images {
+    for (range, resource) in images {
         let Some(line) = pill_lines(text, range.clone(), left, |index| {
             layout.position_for_index(index)
         })
@@ -126,9 +138,7 @@ fn paint_inline_images(
         .next() else {
             continue;
         };
-        let Some(Ok(image)) =
-            window.use_asset::<ImgResourceLoader>(&Resource::Path(path.clone().into()), cx)
-        else {
+        let Some(Ok(image)) = window.use_asset::<ImgResourceLoader>(resource, cx) else {
             continue;
         };
         let side = line_height.min(px(INLINE_IMAGE_SIZE));
@@ -143,6 +153,72 @@ fn paint_inline_images(
             0,
             false,
         );
+        painted.push(range.clone());
+    }
+    painted
+}
+
+/// How much larger an emoji glyph is drawn so one emoji is as wide as an inline image, from
+/// the width of one emoji at text size. Never smaller: a heading's emoji keep their size.
+fn emoji_scale(one_emoji_width: Pixels, side: Pixels) -> f32 {
+    if one_emoji_width <= px(0.) {
+        return 1.;
+    }
+    (side / one_emoji_width).max(1.)
+}
+
+/// Redraws each emoji glyph centred on its place in the text, scaled so one emoji is as wide
+/// as an inline image (`INLINE_IMAGE_SIZE`, at most the line height). The scale comes from a
+/// reference emoji, so a sequence the font draws as several glyphs grows wider, not smaller.
+fn paint_emoji_glyphs(
+    ranges: &[Range<usize>],
+    family: &SharedString,
+    text: &SharedString,
+    layout: &TextLayout,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let line_height = layout.line_height();
+    let left = layout.bounds().left();
+    let style = window.text_style();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let side = line_height.min(px(INLINE_IMAGE_SIZE));
+    if ranges.is_empty() {
+        return;
+    }
+    let run = |len| TextRun {
+        len,
+        font: Font {
+            family: family.clone(),
+            ..style.font()
+        },
+        color: style.color.opacity(1.),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    const REFERENCE: &str = "\u{1f600}";
+    let reference =
+        window
+            .text_system()
+            .shape_line(REFERENCE.into(), font_size, &[run(REFERENCE.len())], None);
+    let scaled_size = font_size * emoji_scale(reference.width, side);
+    for range in ranges {
+        let Some(line) = pill_lines(text, range.clone(), left, |index| {
+            layout.position_for_index(index)
+        })
+        .into_iter()
+        .next() else {
+            continue;
+        };
+        let emoji = SharedString::from(text[range.clone()].to_string());
+        let shaped =
+            window
+                .text_system()
+                .shape_line(emoji.clone(), scaled_size, &[run(emoji.len())], None);
+        let center_x = line.left + (line.right - line.left) / 2.;
+        let origin = point(center_x - shaped.width / 2., line.top);
+        let _ = shaped.paint(origin, line_height, TextAlign::Left, None, window, cx);
     }
 }
 
@@ -275,7 +351,7 @@ impl IntoElement for SelectableRichText {
 
 impl Element for SelectableRichText {
     type RequestLayoutState = Participant;
-    type PrepaintState = (Hitbox, Option<LinkTooltip>);
+    type PrepaintState = (Hitbox, Option<LinkTooltip>, Option<LinkContextMenu>);
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -321,8 +397,11 @@ impl Element for SelectableRichText {
             .with_text_bounds(vec![bounds])
             .with_rendered_element(handle, window, cx);
         handle.register(registration, window, cx);
-        let tooltip = LinkTooltip::prepaint(global_id, !self.links.is_empty(), window);
-        (hitbox, tooltip)
+        let has_links = !self.links.is_empty();
+        let menu = LinkContextMenu::prepaint(global_id, has_links, window, cx);
+        let menu_open = menu.as_ref().is_some_and(LinkContextMenu::is_open);
+        let tooltip = LinkTooltip::prepaint(global_id, has_links && !menu_open, window);
+        (hitbox, tooltip, menu)
     }
 
     fn paint(
@@ -331,7 +410,7 @@ impl Element for SelectableRichText {
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         participant: &mut Self::RequestLayoutState,
-        (hitbox, tooltip): &mut Self::PrepaintState,
+        (hitbox, tooltip, menu): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -382,7 +461,22 @@ impl Element for SelectableRichText {
             window,
             cx,
         );
-        paint_inline_images(&self.inline_images, &self.text, &layout, window, cx);
+        let pictured = paint_inline_images(&self.inline_images, &self.text, &layout, window, cx);
+        // An emoji with a bundled picture is drawn from the font only until the picture loads.
+        let glyphs: Vec<_> = self
+            .emoji_glyphs
+            .iter()
+            .filter(|range| !pictured.contains(range))
+            .cloned()
+            .collect();
+        paint_emoji_glyphs(
+            &glyphs,
+            &SharedString::from(app_base::theme::EMOJI_FONT_FAMILY),
+            &self.text,
+            &layout,
+            window,
+            cx,
+        );
 
         let hovered_link = hitbox.is_hovered(window)
             && link_at(&layout, &self.links, window.mouse_position()).is_some();
@@ -392,25 +486,6 @@ impl Element for SelectableRichText {
             CursorStyle::IBeam
         };
         window.set_cursor_style(cursor, hitbox);
-        if let Some(tooltip) = tooltip {
-            let (tooltip_layout, tooltip_links) = (layout.clone(), self.links.clone());
-            tooltip.paint(
-                hitbox,
-                move |position| link_at(&tooltip_layout, &tooltip_links, position),
-                window,
-            );
-        }
-        if !self.links.is_empty() {
-            let (hover_layout, hover_links, hover_hitbox) =
-                (layout.clone(), self.links.clone(), hitbox.clone());
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
-                let over_link = hover_hitbox.is_hovered(window)
-                    && link_at(&hover_layout, &hover_links, event.position).is_some();
-                if phase.bubble() && over_link != hovered_link {
-                    window.refresh();
-                }
-            });
-        }
         // gpui-base updates the selection on drag without notifying a view, so nothing redraws.
         window.on_mouse_event(|event: &MouseMoveEvent, phase, window, _| {
             if phase.bubble() && event.pressed_button == Some(MouseButton::Left) {
@@ -420,16 +495,38 @@ impl Element for SelectableRichText {
         if self.links.is_empty() {
             return;
         }
-        let links = std::mem::take(&mut self.links);
+        let links = Rc::new(std::mem::take(&mut self.links));
+        let url_at = move |position| link_at(&layout, &links, position);
+        if let Some(tooltip) = tooltip {
+            tooltip.paint(hitbox, url_at.clone(), window);
+        }
+        let left_pressed = menu.as_ref().map(|menu| menu.left_pressed());
+        if let Some(menu) = menu {
+            menu.paint(hitbox, url_at.clone(), window, cx);
+        }
+        let hover_hitbox = hitbox.clone();
+        let hover_url = url_at.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            let over_link = hover_hitbox.is_hovered(window) && hover_url(event.position).is_some();
+            if phase.bubble() && over_link != hovered_link {
+                window.refresh();
+            }
+        });
         let hitbox = hitbox.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if !phase.bubble() || event.button != MouseButton::Left || !hitbox.is_hovered(window) {
+            if !phase.bubble() || event.button != MouseButton::Left {
+                return;
+            }
+            let pressed_here = left_pressed
+                .as_ref()
+                .is_none_or(|pressed| pressed.replace(false));
+            if !pressed_here || !hitbox.is_hovered(window) {
                 return;
             }
             if !TextSelection::selected_text(window, cx).is_empty() {
                 return;
             }
-            if let Some(url) = link_at(&layout, &links, event.position)
+            if let Some(url) = url_at(event.position)
                 && !open_profile_link(&url, event.position, cx)
             {
                 open_link(&url, cx);
@@ -483,6 +580,14 @@ mod tests {
         })
     }
 
+    #[test]
+    fn emoji_grow_to_picture_size_and_never_shrink() {
+        use super::emoji_scale;
+        use gpui_kit::px;
+        assert_eq!(emoji_scale(px(16.), px(20.)), 1.25);
+        assert_eq!(emoji_scale(px(23.), px(20.)), 1.);
+        assert_eq!(emoji_scale(px(0.), px(20.)), 1.);
+    }
     #[gpui_kit::test]
     fn drag_selects_styled_text_for_copy(cx: &mut TestAppContext) {
         let handle = mount(cx);

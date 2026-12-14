@@ -11,9 +11,12 @@ use teams_core::{Draft, MentionInput, OBJECT_MARK};
 #[cfg(test)]
 use crate::agent_api::body::body_blocks;
 use crate::agent_api::{ProposalEntry, ProposalPicture, ProposalStatus, agent_label};
+use crate::i18n::{tr, tr_with};
 use crate::render::render_blocks;
 use crate::theme;
-use crate::views::attachment_tray::{Classification, OutgoingImage, classify, inline_image};
+use crate::views::attachment_tray::{
+    Classification, Destination, OutgoingImage, classify, inline_image,
+};
 use crate::views::composer::{Outgoing, ReplyPreview};
 use crate::views::widgets::icon;
 
@@ -113,7 +116,7 @@ fn free_writing_row(entry: &ProposalEntry, allow: AllowAction) -> Option<Div> {
                         div()
                             .text_size(px(12.))
                             .text_color(theme::text_soft())
-                            .child("Send and allow for"),
+                            .child(tr("proposal.send_and_allow")),
                     )
                     .children(chips),
             ),
@@ -142,11 +145,14 @@ pub fn free_writing_bar(agent: &str, until: DateTime<Utc>, stop: CardAction) -> 
                 .truncate()
                 .text_size(px(12.))
                 .text_color(theme::text_muted())
-                .child(format!("{agent} writes here without review until {until}")),
+                .child(tr_with(
+                    "proposal.free_writing",
+                    &[("agent", agent), ("time", &until.to_string())],
+                )),
         )
         .child(card_button(
             "free-writing-stop",
-            "Stop",
+            tr("common.stop"),
             theme::surface_raised(),
             theme::text(),
             stop,
@@ -161,13 +167,13 @@ fn open_session(session_id: &str, _window: &mut Window, cx: &mut App) {
     crate::agents::open_session(session_id, cx);
 }
 
-fn inline_flags(pictures: &[ProposalPicture]) -> Vec<bool> {
+fn inline_flags(pictures: &[ProposalPicture], destination: Destination) -> Vec<bool> {
     let mut inline_used = 0;
     pictures
         .iter()
         .map(|picture| {
             let inline = matches!(
-                classify(&picture.name, &picture.bytes, inline_used),
+                classify(&picture.name, &picture.bytes, inline_used, destination),
                 Classification::Inline(_)
             );
             if inline {
@@ -178,8 +184,8 @@ fn inline_flags(pictures: &[ProposalPicture]) -> Vec<bool> {
         .collect()
 }
 
-pub fn needs_upload(entry: &ProposalEntry) -> bool {
-    inline_flags(&entry.images).contains(&false)
+pub fn needs_upload(entry: &ProposalEntry, destination: Destination) -> bool {
+    inline_flags(&entry.images, destination).contains(&false)
 }
 
 pub fn picture_files(entry: &ProposalEntry) -> Vec<(String, Vec<u8>)> {
@@ -190,9 +196,22 @@ pub fn picture_files(entry: &ProposalEntry) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+pub fn mentions(entry: &ProposalEntry) -> Vec<MentionInput> {
+    entry
+        .proposal
+        .mentions
+        .iter()
+        .map(|mention| MentionInput::user(&mention.user_id, &mention.name))
+        .collect()
+}
+
 /// Carries only the images the composer would send inline; `needs_upload` tells when others are left.
-pub fn outgoing_for(entry: &ProposalEntry, reply: Option<ReplyPreview>) -> Outgoing {
-    let flags = inline_flags(&entry.images);
+pub fn outgoing_for(
+    entry: &ProposalEntry,
+    reply: Option<ReplyPreview>,
+    destination: Destination,
+) -> Outgoing {
+    let flags = inline_flags(&entry.images, destination);
     let images: Vec<OutgoingImage> = entry
         .images
         .iter()
@@ -210,12 +229,7 @@ pub fn outgoing_for(entry: &ProposalEntry, reply: Option<ReplyPreview>) -> Outgo
         banner: None,
         draft: Draft::from_markdown(&markdown),
         subject: entry.proposal.subject.clone(),
-        mentions: entry
-            .proposal
-            .mentions
-            .iter()
-            .map(|mention| MentionInput::user(&mention.user_id, &mention.name))
-            .collect(),
+        mentions: mentions(entry),
         reply,
         edit: None,
         images,
@@ -266,16 +280,22 @@ fn thumbnails(pictures: &[ProposalPicture]) -> Div {
 pub fn age_label(created_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (now - created_at).num_minutes().max(0);
     match minutes {
-        0 => "just now".to_owned(),
-        1..=59 => format!("{minutes} min ago"),
-        60..=1439 => format!("{} h ago", minutes / 60),
-        _ => format!("{} d ago", minutes / 1440),
+        0 => tr("proposal.just_now"),
+        1..=59 => tr_with("proposal.minutes_ago", &[("count", &minutes.to_string())]),
+        60..=1439 => tr_with(
+            "proposal.hours_ago",
+            &[("count", &(minutes / 60).to_string())],
+        ),
+        _ => tr_with(
+            "proposal.days_ago",
+            &[("count", &(minutes / 1440).to_string())],
+        ),
     }
 }
 
 pub(super) fn card_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     background: Hsla,
     color: Hsla,
     action: CardAction,
@@ -293,7 +313,7 @@ pub(super) fn card_button(
         .bg(background)
         .text_color(color)
         .hover(|button| button.opacity(0.85))
-        .child(label)
+        .child(label.into())
         .on_click(move |_, window, cx| action(window, cx))
 }
 
@@ -302,22 +322,30 @@ fn header_text(entry: &ProposalEntry, now: DateTime<Utc>) -> (String, Hsla, Opti
     match &entry.status {
         ProposalStatus::Pending => (
             match entry.proposal.subject {
-                Some(_) => format!("{agent} proposes a post"),
-                None => format!("{agent} proposes a reply"),
+                Some(_) => tr_with("proposal.proposes_post", &[("agent", &agent)]),
+                None => tr_with("proposal.proposes_reply", &[("agent", &agent)]),
             },
             theme::accent_text(),
             Some(format!(" - {}", age_label(entry.proposal.created_at, now))),
         ),
         ProposalStatus::Stale { answered_at } => (
-            format!(
-                "{agent}'s reply is outdated - you answered at {}",
-                answered_at.format(crate::format::clock_format())
+            tr_with(
+                "proposal.outdated",
+                &[
+                    ("agent", &agent),
+                    (
+                        "time",
+                        &answered_at
+                            .format(crate::format::clock_format())
+                            .to_string(),
+                    ),
+                ],
             ),
             theme::text_muted(),
             None,
         ),
         ProposalStatus::Failed { reason } => (
-            format!("Could not send - {reason}"),
+            tr_with("proposal.could_not_send", &[("reason", reason.as_str())]),
             theme::red_soft(),
             None,
         ),
@@ -403,7 +431,11 @@ pub fn render(
         .child(render_blocks(&entry.body, "proposal-body", false, cx))
         .when(!labels.is_empty(), |body| {
             body.tooltip(move |window, cx| {
-                Tooltip::new(format!("Mentions: {}", labels.join(", "))).build(window, cx)
+                Tooltip::new(tr_with(
+                    "proposal.mentions",
+                    &[("names", &labels.join(", "))],
+                ))
+                .build(window, cx)
             })
         });
     let images = (!entry.images.is_empty()).then(|| thumbnails(&entry.images));
@@ -423,7 +455,11 @@ pub fn render(
         .when(!stale, |row| {
             row.child(card_button(
                 "proposal-send",
-                if failed { "Retry" } else { "Send" },
+                if failed {
+                    tr("common.retry")
+                } else {
+                    tr("common.send")
+                },
                 theme::accent(),
                 theme::on_accent(),
                 actions.send.clone(),
@@ -431,14 +467,14 @@ pub fn render(
         })
         .child(card_button(
             "proposal-edit",
-            "Edit",
+            tr("proposal.edit"),
             theme::surface_raised(),
             theme::text(),
             actions.edit.clone(),
         ))
         .child(card_button(
             "proposal-discard",
-            "Discard",
+            tr("proposal.discard"),
             theme::surface_raised(),
             theme::text(),
             actions.discard.clone(),
@@ -450,7 +486,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(theme::accent_text())
-                .child("Open session")
+                .child(tr("agents.run.open_session"))
                 .on_click(move |_, window, cx| open_session(&session_id, window, cx))
         }));
     v_flex()
@@ -533,7 +569,9 @@ mod tests {
         age_label, duration_label, free_writing_choices, needs_upload, outgoing_for, picture_files,
         sample_entry, sample_png, thumbnail_size,
     };
-    use crate::views::attachment_tray::{AttachmentTray, INLINE_IMAGE_MAX_BYTES, OutgoingImage};
+    use crate::views::attachment_tray::{
+        AttachmentTray, CHANNEL_INLINE_IMAGE_MAX_BYTES, Destination, OutgoingImage,
+    };
 
     const TWO_MEGABYTES: usize = 2 * 1024 * 1024;
 
@@ -549,6 +587,8 @@ mod tests {
     #[test]
     fn age_labels_follow_the_elapsed_time() {
         let now = Utc::now();
+        let _guard = crate::i18n::locale_test_lock();
+        app_base::ui_locale::apply_locale("en");
         let label = |minutes: i64| age_label(now - Duration::minutes(minutes), now);
         assert_eq!(label(0), "just now");
         assert_eq!(label(1), "1 min ago");
@@ -573,8 +613,8 @@ mod tests {
             &[("u1", "Ada Example"), ("u2", "Bo")],
             &[sample_png(2, 0), sample_png(3, 0)],
         );
-        assert!(!needs_upload(&entry));
-        let outgoing = outgoing_for(&entry, None);
+        assert!(!needs_upload(&entry, Destination::Chat));
+        let outgoing = outgoing_for(&entry, None, Destination::Chat);
         assert_eq!(
             outgoing.mentions,
             [
@@ -597,7 +637,7 @@ mod tests {
 
     #[test]
     fn a_proposal_without_extras_stays_plain_text() {
-        let outgoing = outgoing_for(&sample_entry("hello", &[], &[]), None);
+        let outgoing = outgoing_for(&sample_entry("hello", &[], &[]), None, Destination::Chat);
         assert!(outgoing.mentions.is_empty());
         assert!(outgoing.images.is_empty());
         assert_eq!(outgoing.html(), "hello");
@@ -607,27 +647,43 @@ mod tests {
     fn images_over_the_inline_limits_are_left_for_upload() {
         let big = || sample_png(2, TWO_MEGABYTES);
         let entry = sample_entry("two big ones", &[], &[big(), big()]);
-        assert!(needs_upload(&entry));
-        let outgoing = outgoing_for(&entry, None);
+        assert!(needs_upload(&entry, Destination::Channel));
+        let outgoing = outgoing_for(&entry, None, Destination::Channel);
         assert!(outgoing.images.is_empty());
         assert_eq!(picture_files(&entry).len(), 2);
 
         let mixed = sample_entry("mixed", &[], &[sample_png(2, 0), big(), sample_png(3, 0)]);
-        assert!(needs_upload(&mixed));
-        assert_eq!(outgoing_for(&mixed, None).images.len(), 2);
+        assert!(needs_upload(&mixed, Destination::Channel));
+        assert_eq!(
+            outgoing_for(&mixed, None, Destination::Channel)
+                .images
+                .len(),
+            2
+        );
 
         let over_one = sample_entry(
             "limit",
             &[],
-            &[sample_png(2, INLINE_IMAGE_MAX_BYTES as usize + 1)],
+            &[sample_png(2, CHANNEL_INLINE_IMAGE_MAX_BYTES as usize + 1)],
         );
-        assert!(needs_upload(&over_one));
+        assert!(needs_upload(&over_one, Destination::Channel));
         let at_limit = sample_entry(
             "limit",
             &[],
-            &[sample_png(2, INLINE_IMAGE_MAX_BYTES as usize)],
+            &[sample_png(2, CHANNEL_INLINE_IMAGE_MAX_BYTES as usize)],
         );
-        assert!(!needs_upload(&at_limit));
+        assert!(!needs_upload(&at_limit, Destination::Channel));
+    }
+
+    #[test]
+    fn a_chat_sends_large_images_inline_without_review() {
+        let big = || sample_png(2, TWO_MEGABYTES);
+        let entry = sample_entry("two big ones", &[], &[big(), big()]);
+        assert!(!needs_upload(&entry, Destination::Chat));
+        assert_eq!(
+            outgoing_for(&entry, None, Destination::Chat).images.len(),
+            2
+        );
     }
 
     #[test]
@@ -642,14 +698,19 @@ mod tests {
                 almost_one_megabyte(),
             ],
         );
-        assert!(needs_upload(&entry));
-        assert_eq!(outgoing_for(&entry, None).images.len(), 2);
+        assert!(needs_upload(&entry, Destination::Channel));
+        assert_eq!(
+            outgoing_for(&entry, None, Destination::Channel)
+                .images
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn inline_images_go_back_into_the_tray_in_order() {
         let entry = sample_entry("look", &[], &[sample_png(2, 0), sample_png(3, 0)]);
-        let outgoing = outgoing_for(&entry, None);
+        let outgoing = outgoing_for(&entry, None, Destination::Chat);
         let mut tray = AttachmentTray::default();
         let ids = tray.restore(&outgoing.images, &outgoing.files);
         assert_eq!(ids.len(), 2);

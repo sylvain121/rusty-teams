@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chatsvc::{
-    CallbackReplier, InstanceNames, Realtime, RealtimeConfig, RealtimeEvent, TrouterCallback,
-    TrouterEndpoint,
+    CallbackReplier, Confirmed, InstanceNames, Liveness, Realtime, RealtimeConfig, RealtimeEvent,
+    StatusEvent, TrouterCallback, TrouterEndpoint,
 };
 use session::Session;
 use tokio::sync::{mpsc, oneshot};
@@ -43,6 +43,13 @@ pub fn calling_instance_names() -> InstanceNames {
         endpoint_storage_key: "__callingEpid".into(),
     }
 }
+
+/// The proof wait (4 s) plus an immediate reconnect: token, socket, handshake and registrar.
+/// Past it the call joins anyway.
+const CALLBACK_SOCKET_WAIT: Duration = Duration::from_secs(12);
+/// The new address reaches the engine through the event pump, just after the proof.
+const ENDPOINT_SWITCH_WAIT: Duration = Duration::from_secs(2);
+const ENDPOINT_SWITCH_POLL: Duration = Duration::from_millis(25);
 
 pub fn calling_realtime_config(ringable: bool, instance: InstanceNames) -> RealtimeConfig {
     RealtimeConfig {
@@ -126,6 +133,9 @@ pub enum EngineEvent {
         kind: EndKind,
         answered_by: Option<String>,
     },
+    /// The calling Trouter socket changed state, with the reason it gave, for the diagnostics
+    /// log: a dead callback socket leaves a join on "Joining" (#363).
+    CallbackSocket(StatusEvent),
 }
 
 enum RingCommand {
@@ -148,6 +158,7 @@ pub(crate) struct Inner {
     pub(crate) gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) relay: RelayCache,
     endpoint: Mutex<TrouterEndpoint>,
+    liveness: Liveness,
     routes: Mutex<HashMap<String, Route>>,
     rings: Mutex<HashMap<u64, mpsc::UnboundedSender<RingCommand>>>,
     seen: Mutex<HashMap<(String, String), Instant>>,
@@ -163,6 +174,32 @@ pub(crate) struct Inner {
 impl Inner {
     pub(crate) fn endpoint(&self) -> TrouterEndpoint {
         self.endpoint.lock().expect("endpoint lock").clone()
+    }
+
+    /// Makes sure the callback socket still delivers before a call hands out its address: a
+    /// socket that died without a close would swallow the media answer and leave the call on
+    /// "Joining" (#363). A dead one reconnects, and this waits for the new address.
+    pub(crate) async fn confirm_callback_socket(&self) -> String {
+        let before = self.endpoint().trouter_uri;
+        let started = Instant::now();
+        let outcome = self.liveness.confirm(CALLBACK_SOCKET_WAIT).await;
+        let label = match outcome {
+            Confirmed::Alive => "answered",
+            Confirmed::Unsupported => "in-page socket, not checked",
+            Confirmed::Unconfirmed => "no answer and no new socket, joining anyway",
+            Confirmed::Reconnected => {
+                let deadline = Instant::now() + ENDPOINT_SWITCH_WAIT;
+                while self.endpoint().trouter_uri == before && Instant::now() < deadline {
+                    tokio::time::sleep(ENDPOINT_SWITCH_POLL).await;
+                }
+                if self.endpoint().trouter_uri == before {
+                    "silent, reconnected, address unchanged"
+                } else {
+                    "silent, reconnected, new address"
+                }
+            }
+        };
+        format!("{label} in {} ms", started.elapsed().as_millis())
     }
 
     pub(crate) fn register_route(
@@ -329,6 +366,7 @@ impl CallEngine {
             replier,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             endpoint: Mutex::new(endpoint),
+            liveness: realtime.liveness(),
             routes: Mutex::default(),
             rings: Mutex::default(),
             seen: Mutex::default(),
@@ -476,7 +514,7 @@ async fn pump_realtime(mut realtime: Realtime, inner: Arc<Inner>, mut stop: ones
                 Some(RealtimeEvent::Endpoint(endpoint)) => *inner.endpoint.lock().expect("endpoint lock") = endpoint,
                 Some(RealtimeEvent::Status(status)) => {
                     if last_status.as_ref() != Some(&status) {
-                        eprintln!("calls: trouter {:?} {}", status.kind, status.detail);
+                        inner.emit(EngineEvent::CallbackSocket(status.clone()));
                         last_status = Some(status);
                     }
                 }
@@ -530,7 +568,10 @@ impl CallEngine {
 
 fn prefetch_relay(inner: Arc<Inner>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let _ = inner.relay.grant(&inner.session).await;
+        let (_grant, _selection) = tokio::join!(
+            inner.relay.grant(&inner.session),
+            inner.relay.resolve_host(&inner.config.relay_host),
+        );
     })
 }
 

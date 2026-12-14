@@ -39,6 +39,11 @@ const URGENT_ACK_EMOTION: &str = "acks";
 pub struct RemotePage {
     pub items: Vec<Message>,
     pub next_link: Option<String>,
+    /// Older items exist behind a link this client does not follow (chat pages): the history
+    /// goes on although `next_link` is `None`.
+    pub older_unfollowed: bool,
+    /// Every message that arrived at or after this is in this page or a newer one. Chat pages
+    /// set it because the chat service lists by last change; `None` means the oldest item.
     pub oldest_at: Option<DateTime<Utc>>,
 }
 
@@ -64,10 +69,11 @@ pub trait Remote {
     async fn chat_members(&self, chat_id: &str) -> Result<Vec<Member>>;
     async fn joined_teams(&self) -> Result<Vec<Team>>;
     async fn channels_for_teams(&self, team_ids: &[String]) -> Result<Vec<Result<Vec<Channel>>>>;
+    /// The newest page of a chat, or with `older_link` the page behind a `next_link` of it.
     async fn chat_messages(
         &self,
         chat_id: &str,
-        before: Option<DateTime<Utc>>,
+        older_link: Option<&str>,
         top: usize,
     ) -> Result<RemotePage>;
     async fn chat_message(&self, chat_id: &str, message_id: &str) -> Result<Message>;
@@ -155,6 +161,10 @@ pub trait Remote {
     }
     async fn set_chat_topic(&self, _chat_id: &str, _topic: &str) -> Result<()> {
         Err(Error::Unsupported("renaming a chat"))
+    }
+    /// Uploads a group chat's picture (a square JPEG) and sets it; answers the picture url.
+    async fn set_chat_picture(&self, _chat_id: &str, _jpeg: &[u8]) -> Result<String> {
+        Err(Error::Unsupported("changing a chat picture"))
     }
     async fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<()>;
     async fn set_read_horizon(&self, conversation_id: &str, horizon: &str) -> Result<()>;
@@ -578,6 +588,10 @@ pub trait Remote {
         Err(Error::Unsupported("messaging policy"))
     }
 
+    async fn allow_paste_internet_image(&self) -> Result<bool> {
+        Err(Error::Unsupported("messaging policy"))
+    }
+
     async fn ack_urgent_message(&self, _chat_id: &str, _message_id: &str) -> Result<()> {
         Err(Error::Unsupported("urgent message acknowledgement"))
     }
@@ -712,11 +726,11 @@ impl Remote for Graph {
     async fn chat_messages(
         &self,
         chat_id: &str,
-        before: Option<DateTime<Utc>>,
+        older_link: Option<&str>,
         top: usize,
     ) -> Result<RemotePage> {
         NativeChats::new(self.session())
-            .messages(chat_id, before, top)
+            .messages(chat_id, older_link, top)
             .await
     }
 
@@ -887,6 +901,16 @@ impl Remote for Graph {
         Ok(ThreadMembers::new(self.session())
             .set_topic(chat_id, topic)
             .await?)
+    }
+
+    async fn set_chat_picture(&self, chat_id: &str, jpeg: &[u8]) -> Result<String> {
+        let picture = chatsvc::ams::Ams::new(self.session())
+            .upload_group_picture(chat_id, jpeg)
+            .await?;
+        ThreadMembers::new(self.session())
+            .set_picture(chat_id, &picture.url)
+            .await?;
+        Ok(picture.url)
     }
 
     async fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<()> {
@@ -1240,11 +1264,11 @@ impl Remote for Graph {
         let ams_url = chatsvc::hosted_content_image_url(url);
         let url = ams_url.as_deref().unwrap_or(url);
         let image = if chatsvc::is_ams_image_url(url) {
-            chatsvc::ams::Ams::new(self.session())
+            chatsvc::ams::Ams::new(self.media_session())
                 .download_image(url)
                 .await?
         } else if chatsvc::is_link_image_url(url) {
-            Messages::new(self.session()).link_image(url).await?
+            Messages::new(self.media_session()).link_image(url).await?
         } else {
             return Ok(Graph::download_hosted_content(self, url).await?);
         };
@@ -1605,6 +1629,12 @@ impl Remote for Graph {
             .await?)
     }
 
+    async fn allow_paste_internet_image(&self) -> Result<bool> {
+        Ok(LanguageSettingsClient::new(self.session())
+            .read_allow_paste_internet_image()
+            .await?)
+    }
+
     async fn patch_language_settings(&self, patch: serde_json::Value) -> Result<()> {
         Ok(LanguageSettingsClient::new(self.session())
             .patch(patch)
@@ -1758,6 +1788,7 @@ impl From<graph::Page<Message>> for RemotePage {
         RemotePage {
             items: page.items,
             next_link: page.next_link,
+            older_unfollowed: false,
             oldest_at: None,
         }
     }

@@ -18,6 +18,7 @@ use super::switcher::clamp_highlight;
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::data::{self, Directory, Person};
+use crate::i18n::{tr, tr_with};
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
 
@@ -33,7 +34,6 @@ const EMPTY_ICON_SIZE: f32 = 72.;
 const NEW_CONVERSATION_TITLE: &str = "You're starting a new conversation";
 const NEW_CONVERSATION_HINT: &str = "Type your first message below.";
 const TO_PLACEHOLDER: &str = "Enter name or email";
-const DEFAULT_PLACEHOLDER: &str = "Type a message";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pick {
@@ -140,9 +140,11 @@ pub fn search_results(
 
 pub fn composer_placeholder(chips: &[Pick], group_name: &str) -> String {
     match chips {
-        [chip] => format!("Message {}", chip.name),
-        [_, _, ..] if !group_name.trim().is_empty() => format!("Message {}", group_name.trim()),
-        _ => DEFAULT_PLACEHOLDER.to_owned(),
+        [chip] => tr_with("composer.message_to", &[("name", chip.name.as_str())]),
+        [_, _, ..] if !group_name.trim().is_empty() => {
+            tr_with("composer.message_to", &[("name", group_name.trim())])
+        }
+        _ => tr("composer.placeholder"),
     }
 }
 
@@ -168,6 +170,15 @@ fn pick_from_user(user: graph::User) -> Option<Pick> {
         mail,
         organization,
     })
+}
+
+fn pick_from_personal(person: chatsvc::personal::PersonalPerson) -> Pick {
+    Pick {
+        user_id: person.user_id,
+        name: person.display_name,
+        mail: person.email,
+        organization: person.organization,
+    }
 }
 
 fn pick_from_search_person(person: &SearchPerson) -> Option<Pick> {
@@ -421,6 +432,21 @@ impl NewChatDraft {
                     this.update(cx, |this, cx| this.apply_search(generation, result, cx))
                         .ok();
                 }));
+            } else if let Some(session) = self.app.read(cx).personal_session.clone() {
+                // Personal path: middle-tier searchUsers (no Graph engine).
+                self.searching = true;
+                let generation = self.generation;
+                self.search = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+                    let receiver = runtime::spawn(async move {
+                        chatsvc::personal::search_people(&session, &query).await
+                    });
+                    let result = receiver.await;
+                    this.update(cx, |this, cx| {
+                        this.apply_personal_search(generation, result, cx)
+                    })
+                    .ok();
+                }));
             }
         }
         cx.notify();
@@ -461,6 +487,41 @@ impl NewChatDraft {
                     .iter()
                     .filter_map(pick_from_search_person)
                     .collect();
+            }
+            _ => self.search_failed = true,
+        }
+        self.highlighted = held
+            .and_then(|user_id| {
+                self.results(cx)
+                    .iter()
+                    .position(|pick| pick.user_id == user_id)
+            })
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    fn apply_personal_search(
+        &mut self,
+        generation: u64,
+        result: Result<
+            chatsvc::Result<Vec<chatsvc::personal::PersonalPerson>>,
+            tokio::sync::oneshot::error::RecvError,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        self.searching = false;
+        let held = self
+            .results(cx)
+            .into_iter()
+            .nth(self.highlighted)
+            .map(|pick| pick.user_id);
+        match result {
+            Ok(Ok(people)) => {
+                self.search_failed = false;
+                self.remote = people.into_iter().map(pick_from_personal).collect();
             }
             _ => self.search_failed = true,
         }
@@ -1038,6 +1099,8 @@ mod tests {
     fn placeholder_follows_the_recipients() {
         let one = [pick("ann", "Ann", None)];
         let two = [pick("ann", "Ann", None), pick("bob", "Bob", None)];
+        let _guard = crate::i18n::locale_test_lock();
+        app_base::ui_locale::apply_locale("en");
         assert_eq!(composer_placeholder(&[], ""), "Type a message");
         assert_eq!(composer_placeholder(&one, "ignored"), "Message Ann");
         assert_eq!(composer_placeholder(&two, " "), "Type a message");
@@ -1078,6 +1141,7 @@ mod tests {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
+                ..Default::default()
             };
             cx.update(|cx| {
                 let app = cx.new(|_| {

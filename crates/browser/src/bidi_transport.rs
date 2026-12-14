@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use session::{
     App, BoxFuture, Diagnosis, Error, OpenedTab, Result, TabChannel, TabCommand, TabEvent,
     Transport, is_login_url,
@@ -69,6 +69,10 @@ fn protocol(error: BrowserError) -> Error {
 impl Transport for BidiTransport {
     fn supports_cdp(&self) -> bool {
         false
+    }
+
+    fn supports_cookie_storage(&self) -> bool {
+        true
     }
 
     fn check(&self) -> BoxFuture<'_, Result<()>> {
@@ -291,10 +295,159 @@ async fn translate(
             .await
             .map(|_| json!({}))
             .map_err(protocol),
+        "Storage.getCookies" => cookies(bidi, context).await.map_err(protocol),
+        "Storage.setCookies" => {
+            for cookie in params["cookies"].as_array().into_iter().flatten() {
+                set_cookie(bidi, cookie).await.map_err(protocol)?;
+            }
+            Ok(json!({}))
+        }
         other => Err(Error::Cdp(format!(
             "{other} is not available over WebDriver BiDi"
         ))),
     }
+}
+
+/// `Storage.getCookies` for one tab, answered in the CDP shape `session::msal_key` reads.
+async fn cookies(bidi: &Bidi, context: &str) -> std::result::Result<Value, BrowserError> {
+    let result = bidi
+        .call(
+            "storage.getCookies",
+            json!({"filter": {"context": context}}),
+        )
+        .await?;
+    let cookies: Vec<Value> = result["cookies"]
+        .as_array()
+        .map(|cookies| cookies.iter().filter_map(cdp_cookie).collect())
+        .unwrap_or_default();
+    Ok(json!({"cookies": cookies}))
+}
+
+/// One `Storage.setCookies` entry through `storage.setCookie`.
+async fn set_cookie(bidi: &Bidi, cookie: &Value) -> std::result::Result<(), BrowserError> {
+    let cookie = bidi_cookie(cookie)?;
+    bidi.call("storage.setCookie", json!({"cookie": cookie}))
+        .await
+        .map(drop)
+}
+
+/// Gives the MSAL key cookie an expiry before the browser stops, the BiDi counterpart of the CDP
+/// call in `browser`. The visible sign-in window is killed to go headless, and without the expiry
+/// its session cookie dies with it, so MSAL creates a new key and drops the token cache.
+pub(crate) async fn keep_msal_cache_key(bidi: &Bidi) -> std::result::Result<(), BrowserError> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let Some(context) = bidi.contexts().await?.into_iter().next() else {
+        return Ok(());
+    };
+    let cookies = cookies(bidi, &context.id).await?;
+    let Some(params) = session::msal_key::persisted_key_cookies(&cookies, now_secs) else {
+        return Ok(());
+    };
+    for cookie in params["cookies"].as_array().into_iter().flatten() {
+        set_cookie(bidi, cookie).await?;
+    }
+    Ok(())
+}
+
+/// Asks Firefox to quit through the session. Firefox writes cookie changes to disk a moment
+/// later, so SIGTERM right after [`keep_msal_cache_key`] loses the new expiry; a clean quit
+/// writes it first.
+pub(crate) async fn quit(bidi: &Bidi) -> std::result::Result<(), BrowserError> {
+    bidi.call("browser.close", json!({})).await.map(drop)
+}
+
+/// The string inside a BiDi cookie value: Firefox sends `{"type":"string","value":...}`, and a
+/// plain string is accepted too.
+fn cookie_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        value => value["value"].as_str().map(str::to_owned),
+    }
+}
+
+/// A BiDi cookie in the shape CDP's `Storage.getCookies` answers, which [`session::msal_key`] reads.
+fn cdp_cookie(cookie: &Value) -> Option<Value> {
+    let mut cdp = Map::new();
+    cdp.insert("name".into(), cookie["name"].clone());
+    cdp.insert(
+        "value".into(),
+        Value::String(cookie_value(&cookie["value"])?),
+    );
+    for field in ["domain", "path", "secure", "httpOnly"] {
+        if let Some(value) = cookie.get(field) {
+            cdp.insert(field.into(), value.clone());
+        }
+    }
+    if let Some(expiry) = cookie.get("expiry") {
+        cdp.insert("expires".into(), expiry.clone());
+    }
+    if let Some(same_site) = cookie["sameSite"].as_str() {
+        cdp.insert(
+            "sameSite".into(),
+            Value::String(cdp_same_site(same_site).into()),
+        );
+    }
+    Some(Value::Object(cdp))
+}
+
+/// CDP spells the same-site values with a capital letter, BiDi with a small one.
+fn cdp_same_site(same_site: &str) -> &str {
+    match same_site {
+        "none" => "None",
+        "lax" => "Lax",
+        "strict" => "Strict",
+        other => other,
+    }
+}
+
+fn bidi_same_site(same_site: &str) -> &str {
+    match same_site {
+        "None" => "none",
+        "Lax" => "lax",
+        "Strict" => "strict",
+        other => other,
+    }
+}
+
+/// A CDP `Storage.setCookies` entry as `storage.setCookie` takes it: the value is a remote value
+/// and the expiry is called `expiry`.
+fn bidi_cookie(cookie: &Value) -> std::result::Result<Value, BrowserError> {
+    let name = cookie["name"].as_str().unwrap_or_default();
+    let domain = cookie["domain"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| url_host(cookie["url"].as_str().unwrap_or_default()))
+        .ok_or_else(|| BrowserError::Cdp(format!("cookie {name} has no domain")))?;
+    let mut bidi = json!({
+        "name": name,
+        "value": {"type": "string", "value": cookie["value"].as_str().unwrap_or_default()},
+        "domain": domain,
+    });
+    for field in ["path", "secure", "httpOnly"] {
+        if let Some(value) = cookie.get(field) {
+            bidi[field] = value.clone();
+        }
+    }
+    if let Some(same_site) = cookie["sameSite"].as_str() {
+        bidi["sameSite"] = json!(bidi_same_site(same_site));
+    }
+    if let Some(expires) = cookie["expires"].as_u64() {
+        bidi["expiry"] = json!(expires);
+    }
+    Ok(bidi)
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let host = url
+        .split("://")
+        .nth(1)?
+        .split('/')
+        .next()?
+        .split(':')
+        .next()?;
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 async fn add_preload(bidi: &Bidi, state: &Shared, params: Value) -> Result<String> {
@@ -335,6 +488,65 @@ fn tab_event(context: &str, bindings: &HashMap<String, String>, event: &Event) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// A BiDi endpoint that records every method and answers `browser.close` as `close_answers`.
+    async fn fake_firefox(close_answers: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = stream.next().await {
+                let call = serde_json::from_str::<Value>(&text).unwrap();
+                let method = call["method"].as_str().unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(method.clone());
+                let result = match method.as_str() {
+                    "browsingContext.getTree" => {
+                        json!({"contexts": [{"context": "tab-1", "url": "https://teams.cloud.microsoft/"}]})
+                    }
+                    "storage.getCookies" => json!({"cookies": [{
+                        "name": "msal.cache.encryption",
+                        "value": {"type": "string", "value": "test-key"},
+                        "domain": "teams.cloud.microsoft", "path": "/",
+                        "secure": true, "httpOnly": false, "sameSite": "none",
+                    }], "partitionKey": {}}),
+                    _ => json!({}),
+                };
+                let answer = if method == "browser.close" && !close_answers {
+                    json!({"id": call["id"], "type": "error", "error": "unknown error", "message": "test refusal"})
+                } else {
+                    json!({"id": call["id"], "type": "success", "result": result})
+                };
+                stream
+                    .send(Message::text(answer.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        (port, methods)
+    }
+
+    #[tokio::test]
+    async fn the_key_gets_its_expiry_before_firefox_is_asked_to_quit() {
+        let (port, methods) = fake_firefox(true).await;
+        let bidi = Bidi::new(port);
+        keep_msal_cache_key(&bidi).await.unwrap();
+        quit(&bidi).await.unwrap();
+        let methods = methods.lock().unwrap().clone();
+        let position = |name: &str| methods.iter().position(|method| method == name);
+        assert!(position("storage.setCookie").unwrap() < position("browser.close").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_refused_quit_is_an_error() {
+        let (port, _) = fake_firefox(false).await;
+        let bidi = Bidi::new(port);
+        assert!(quit(&bidi).await.is_err());
+    }
 
     fn bindings() -> HashMap<String, String> {
         HashMap::from([("sink#1".to_owned(), "sink".to_owned())])
@@ -370,5 +582,52 @@ mod tests {
             binding_declaration("a'b"),
             r#"(send) => { globalThis["a'b"] = (payload) => send(String(payload)); }"#
         );
+    }
+
+    #[test]
+    fn a_bidi_cookie_takes_the_cdp_shape_with_a_plain_value() {
+        // Firefox (LibreWolf 161) sends the value as a remote value object.
+        let bidi = json!({
+            "domain": "teams.cloud.microsoft", "expiry": 1796824668, "httpOnly": false,
+            "name": "msal.cache.encryption", "path": "/", "sameSite": "none", "secure": true,
+            "size": 29, "value": {"type": "string", "value": "test-key"},
+        });
+        let cdp = cdp_cookie(&bidi).unwrap();
+        assert_eq!(cdp["name"], "msal.cache.encryption");
+        assert_eq!(cdp["value"], "test-key");
+        assert_eq!(cdp["domain"], "teams.cloud.microsoft");
+        assert_eq!(cdp["expires"], 1796824668);
+        assert_eq!(cdp["sameSite"], "None");
+        assert_eq!(cdp["secure"], true);
+        assert_eq!(cdp["httpOnly"], false);
+    }
+
+    #[test]
+    fn a_cdp_cookie_takes_the_bidi_shape_with_a_remote_value() {
+        let cdp = json!({
+            "name": "msal.cache.encryption", "value": "test-key",
+            "domain": "teams.cloud.microsoft", "path": "/", "secure": true, "httpOnly": false,
+            "sameSite": "None", "expires": 1796824668,
+            "partitionKey": {}, "sourceScheme": "Secure", "sourcePort": 443,
+        });
+        let bidi = bidi_cookie(&cdp).unwrap();
+        assert_eq!(
+            bidi["value"],
+            json!({"type": "string", "value": "test-key"})
+        );
+        assert_eq!(bidi["sameSite"], "none");
+        assert_eq!(bidi["expiry"], 1796824668);
+        assert!(bidi.get("expires").is_none());
+        assert!(bidi.get("partitionKey").is_none());
+    }
+
+    #[test]
+    fn a_host_only_cdp_cookie_gets_its_domain_from_the_url() {
+        let cdp = json!({"name": "k", "value": "v", "url": "https://teams.cloud.microsoft/"});
+        assert_eq!(
+            bidi_cookie(&cdp).unwrap()["domain"],
+            "teams.cloud.microsoft"
+        );
+        assert!(bidi_cookie(&json!({"name": "k", "value": "v"})).is_err());
     }
 }

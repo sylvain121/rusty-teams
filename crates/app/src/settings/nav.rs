@@ -28,12 +28,13 @@ const ITEM_RADIUS: f32 = 6.;
 const ITEM_ICON: f32 = 16.;
 const NAV_PADDING_X: f32 = 12.;
 
-const CALENDAR_VIEW_TERMS: [&str; 5] = [
+const CALENDAR_VIEW_TERMS: [&str; 6] = [
     "settings.calendar.default_view",
     "settings.calendar.work_days",
     "settings.calendar.work_hours",
     "settings.calendar.time_scale",
     "settings.calendar.weekend",
+    "settings.calendar.open_expanded",
 ];
 
 const CALENDAR_ACCOUNTS_TERMS: [&str; 12] = [
@@ -56,9 +57,11 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
         SettingsSection::General => vec![
             tr("settings.general.auto_start"),
             tr("settings.general.open_in_background"),
+            tr("settings.general.reopen_last_view"),
             tr("settings.general.show_in_tray"),
             tr("settings.general.close_to_tray"),
             tr("settings.general.confirm_quit_in_call"),
+            tr("settings.general.ask_where_to_save"),
             tr("settings.general.external_browser"),
             tr("settings.general.up_arrow"),
             tr("settings.general.translate_into"),
@@ -84,7 +87,6 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
             tr("settings.appearance.first_day.title"),
             tr("settings.appearance.theme"),
             tr("settings.appearance.color_scheme"),
-            tr("settings.appearance.app_icon"),
         ],
         SettingsSection::Chats => vec![
             tr("settings.chats.density"),
@@ -401,6 +403,7 @@ mod tests {
         assert!(matches(SettingsSection::General, "quitting during a call"));
         assert!(matches(SettingsSection::Devices, "MICRO"));
         assert!(matches(SettingsSection::Calls, "calls"));
+        assert!(matches(SettingsSection::Calendar, "full view"));
         assert!(!matches(SettingsSection::Appearance, "receipts"));
         assert!(matches(SettingsSection::Appearance, "  "));
         assert_eq!(first_match("noise", true), Some(SettingsSection::Devices));
@@ -413,9 +416,11 @@ mod tests {
             SettingsSection::General => &[
                 "settings.general.auto_start",
                 "settings.general.open_in_background",
+                "settings.general.reopen_last_view",
                 "settings.general.show_in_tray",
                 "settings.general.close_to_tray",
                 "settings.general.confirm_quit_in_call",
+                "settings.general.ask_where_to_save",
                 "settings.general.up_arrow",
                 "settings.general.translate_into",
                 "settings.general.behavior_title",
@@ -437,7 +442,6 @@ mod tests {
             SettingsSection::Appearance => &[
                 "settings.appearance.theme",
                 "settings.appearance.color_scheme",
-                "settings.appearance.app_icon",
             ],
             SettingsSection::Chats => &[
                 "settings.chats.density",

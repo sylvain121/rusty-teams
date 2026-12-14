@@ -29,8 +29,8 @@ use crate::call::schedule::DEFAULT_LENGTH_MINUTES;
 use crate::call::slot_select::{SlotSelection, minute_at};
 use crate::call::week::CalendarLoadFailure;
 use crate::call::week_grid::{
-    CalendarSpan, EventLook, WeekBlock, WeekDay, WeekLayout, calendar_index, event_look,
-    hour_label, month_shown, week_days,
+    CalendarSpan, EventLook, WeekBlock, WeekDay, WeekLayout, all_day_bars, all_day_lanes,
+    calendar_index, event_look, hour_label, month_shown, week_days,
 };
 use crate::i18n::tr;
 use crate::theme;
@@ -712,57 +712,97 @@ impl CalendarView {
         colors: &[Hsla],
         send_response: bool,
     ) -> Option<Div> {
-        if days.iter().all(|day| day.all_day.is_empty()) {
+        // Each all-day event is one bar over the days it covers, as Outlook draws it.
+        let bars = all_day_bars(days);
+        let lanes = all_day_lanes(&bars);
+        if lanes == 0 {
             return None;
         }
+        let chip_height = ALL_DAY_HEIGHT - 2. * BLOCK_GAP;
+        let pitch = chip_height + BLOCK_GAP;
+        let columns = days.len() as f32;
+        let height = BLOCK_GAP + lanes as f32 * pitch;
         Some(
             h_flex()
                 .flex_none()
                 .border_b_1()
                 .border_color(theme::border())
                 .child(div().w(px(GUTTER_WIDTH)).flex_none())
-                .children(days.iter().map(|day| {
-                    v_flex()
+                .child(
+                    div()
+                        .relative()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(BLOCK_GAP))
-                        .p(px(BLOCK_GAP))
-                        .border_l_1()
-                        .border_color(theme::border())
-                        .children(day.all_day.iter().map(|&index| {
-                            let event = events[index].clone();
-                            let color = colors[index];
+                        .h(px(height))
+                        .child(h_flex().size_full().children(days.iter().map(|_| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(theme::border())
+                        })))
+                        .children(bars.iter().filter_map(|bar| {
+                            let event = events.get(bar.event_index)?.clone();
+                            let color = *colors.get(bar.event_index)?;
+                            let look = event_look(&event);
                             let open_state = self.state.clone();
                             let (menu_state, menu_event) = (self.state.clone(), event.clone());
-                            // Day-qualified id: multi-day all-day chips share object_id.
-                            div()
-                                .id(SharedString::from(format!(
-                                    "calendar-all-day-{}-{}",
-                                    event.object_id, day.date
-                                )))
-                                .h(px(ALL_DAY_HEIGHT - 2. * BLOCK_GAP))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .bg(event_fill(event_look(&event), color))
-                                .text_size(px(12.))
-                                .truncate()
-                                .cursor_pointer()
-                                .child(event_title(&event))
-                                .on_click(move |_, window, cx| {
-                                    open_calendar_event(
-                                        open_state.clone(),
-                                        event.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .context_menu(move |menu, _, _| {
-                                    event_menu(menu, &menu_state, &menu_event, send_response)
-                                })
-                        }))
-                })),
+                            // Day-qualified id: a multi-day event has one bar per week.
+                            let id = SharedString::from(format!(
+                                "calendar-all-day-{}-{}",
+                                event.object_id,
+                                days.get(bar.first)?.date
+                            ));
+                            Some(
+                                div()
+                                    .absolute()
+                                    .top(px(BLOCK_GAP + bar.lane as f32 * pitch))
+                                    .left(relative(bar.first as f32 / columns))
+                                    .w(relative((bar.last - bar.first + 1) as f32 / columns))
+                                    .px(px(BLOCK_GAP))
+                                    .child(
+                                        div()
+                                            .id(id)
+                                            .h(px(chip_height))
+                                            .flex()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .rounded(px(6.))
+                                            .bg(event_fill(look, color))
+                                            .cursor_pointer()
+                                            .when(look == EventLook::OutOfOffice, |chip| {
+                                                chip.child(hatched_bar(theme::out_of_office()))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px(px(6.))
+                                                    .text_size(px(12.))
+                                                    .truncate()
+                                                    .child(event_title(&event)),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                open_calendar_event(
+                                                    open_state.clone(),
+                                                    event.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .context_menu(move |menu, _, _| {
+                                                event_menu(
+                                                    menu,
+                                                    &menu_state,
+                                                    &menu_event,
+                                                    send_response,
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })),
+                ),
         )
     }
 
@@ -799,7 +839,7 @@ impl CalendarView {
             event.subject.clone(),
         );
         let (title_color, detail_color) = match look {
-            EventLook::Busy => (theme::text(), theme::text_soft()),
+            EventLook::Busy | EventLook::OutOfOffice => (theme::text(), theme::text_soft()),
             EventLook::Free | EventLook::Tentative => (theme::text_soft(), theme::text_muted()),
         };
         // Day-qualified id: overnight / multi-day spans reuse object_id per column.
@@ -1135,7 +1175,7 @@ fn load_notices(
     rows
 }
 
-fn event_menu(
+pub(super) fn event_menu(
     menu: PopupMenu,
     state: &Entity<AppState>,
     event: &CalendarEvent,
@@ -1194,25 +1234,32 @@ fn event_menu(
 
 fn event_fill(look: EventLook, color: Hsla) -> Hsla {
     match look {
-        EventLook::Busy => color.opacity(BUSY_FILL_OPACITY),
+        EventLook::Busy | EventLook::OutOfOffice => color.opacity(BUSY_FILL_OPACITY),
         EventLook::Free | EventLook::Tentative => color.opacity(FREE_FILL_OPACITY),
     }
 }
 
 fn status_bar(look: EventLook, color: Hsla) -> Option<Div> {
-    let bar = div().flex_none().w(px(STATUS_BAR_WIDTH)).h_full();
     match look {
-        EventLook::Busy => Some(bar.bg(color)),
-        EventLook::Tentative => Some(
-            bar.bg(color.opacity(BUSY_FILL_OPACITY))
-                .child(
-                    div()
-                        .size_full()
-                        .bg(pattern_slash(color, HATCH_STRIPE, HATCH_GAP)),
-                ),
-        ),
+        EventLook::Busy => Some(plain_bar().bg(color)),
+        EventLook::Tentative => Some(hatched_bar(color)),
+        EventLook::OutOfOffice => Some(hatched_bar(theme::out_of_office())),
         EventLook::Free => None,
     }
+}
+
+fn plain_bar() -> Div {
+    div().flex_none().w(px(STATUS_BAR_WIDTH)).h_full()
+}
+
+fn hatched_bar(color: Hsla) -> Div {
+    plain_bar()
+        .bg(color.opacity(BUSY_FILL_OPACITY))
+        .child(
+            div()
+                .size_full()
+                .bg(pattern_slash(color, HATCH_STRIPE, HATCH_GAP)),
+        )
 }
 
 /// "Daily Standup Zulal Fouque": bold title, organizer right after it on the same line.
@@ -1336,6 +1383,7 @@ impl Render for CalendarView {
                                 today,
                                 offset,
                                 layout.weekdays(),
+                                send_response,
                             ))
                         } else {
                             calendar

@@ -1,6 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use app_base::account_context::TeamsContext;
 use calling::EngineEvent;
 use chatsvc::{
     Calendar, CalendarEvent, EventKind, MessageEvent, Pins, Realtime, RealtimeConfig,
@@ -10,6 +12,7 @@ use chrono::{DateTime, Local, Offset, Utc};
 use graph::Graph;
 use session::{Session, SessionConfig, Transport};
 use store::Store;
+use store::account::Account;
 use teams_core::{ChatsvcFolderSource, CoreEvent, SyncEngine};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -39,6 +42,7 @@ const PRESENCE_RESUBSCRIBE: Duration = Duration::from_secs(30 * 60);
 const MAX_ERROR_CHARS: usize = 120;
 const IMAGE_DIRECTORY: &str = "images";
 const IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_ARRIVAL_PREVIEWS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -71,6 +75,7 @@ pub enum BackendEvent {
     CalendarNudge(mpsc::UnboundedSender<()>),
     Ring(EngineEvent),
     ThreadChanged(String),
+    IncomingImages(Vec<teams_core::ImageRef>),
     Core(CoreEvent),
     Live(LiveState),
     Typing(TypingEvent),
@@ -81,6 +86,18 @@ pub enum BackendEvent {
     /// Microsoft refused the open guest org's tokens while the home org still signs in.
     GuestOrgRefused(String),
     OrgMessage(crate::org_watch::OrgMessage),
+    /// Another org refuses to renew its session (`needed`), or works again.
+    OrgSignIn {
+        org_id: String,
+        needed: bool,
+    },
+    /// Work path refused a personal MSA; the UI should relaunch into the personal profile.
+    SwitchToPersonal,
+    /// Work path refused a consumer token once; the UI should relaunch the work window with
+    /// OS single sign-on off, so the account picker shows (issue #350).
+    RetryWithoutOsSso,
+    /// The personal Teams Free session, once connected, so the outbox can send through it.
+    PersonalSession(Session),
 }
 
 impl BackendEvent {
@@ -94,6 +111,7 @@ impl BackendEvent {
             BackendEvent::CalendarNudge(_) => "CalendarNudge".into(),
             BackendEvent::Ring(_) => "Ring".into(),
             BackendEvent::ThreadChanged(_) => "ThreadChanged".into(),
+            BackendEvent::IncomingImages(_) => "IncomingImages".into(),
             BackendEvent::Core(event) => {
                 let debug = format!("{event:?}");
                 let name = debug.split(['{', '(', ' ']).next().unwrap_or_default();
@@ -107,11 +125,15 @@ impl BackendEvent {
             BackendEvent::Orgs(_) => "Orgs".into(),
             BackendEvent::GuestOrgRefused(_) => "GuestOrgRefused".into(),
             BackendEvent::OrgMessage(_) => "OrgMessage".into(),
+            BackendEvent::OrgSignIn { .. } => "OrgSignIn".into(),
+            BackendEvent::SwitchToPersonal => "SwitchToPersonal".into(),
+            BackendEvent::RetryWithoutOsSso => "RetryWithoutOsSso".into(),
+            BackendEvent::PersonalSession(_) => "PersonalSession".into(),
         }
     }
 }
 
-type EventSender = mpsc::UnboundedSender<BackendEvent>;
+pub(crate) type EventSender = mpsc::UnboundedSender<BackendEvent>;
 
 pub fn classify_session_error(error: &session::Error) -> ConnectionState {
     match error {
@@ -142,6 +164,61 @@ pub fn classify_core_error(error: &teams_core::Error) -> ConnectionState {
     }
 }
 
+/// What to do when the work path is served a consumer token (a personal MSA signed in).
+///
+/// First time, the Windows account may have signed in silently through OS single sign-on:
+/// mark it and relaunch the work window without SSO, so Microsoft's account picker shows
+/// (issue #350). If the picker is already behind us, the user chose the personal account:
+/// follow it into the personal path as before.
+async fn refuse_consumer_token(refusal: &RefusalOnce, events: &EventSender) {
+    let account = &refusal.account;
+    if refusal.handled.set(()).is_ok() {
+        match consumer_refusal(app_base::account_context::os_sso_refused(account)) {
+            ConsumerRefusal::FollowPersonal => {
+                app_base::account_context::adopt_personal(account, "");
+                let _ = events.send(BackendEvent::SwitchToPersonal);
+            }
+            ConsumerRefusal::RetryWithoutOsSso
+                if app_base::account_context::mark_os_sso_refused(account) =>
+            {
+                let _ = events.send(BackendEvent::RetryWithoutOsSso);
+            }
+            // No marker on disk: a retry would repeat on every start, so follow the account.
+            ConsumerRefusal::RetryWithoutOsSso => {
+                app_base::account_context::adopt_personal(account, "");
+                let _ = events.send(BackendEvent::SwitchToPersonal);
+            }
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// One decision per session: the sync and realtime loops can refuse at the same time, and a
+/// second look at the marker (already written) would wrongly adopt the personal context.
+#[derive(Clone)]
+struct RefusalOnce {
+    account: Account,
+    handled: Arc<std::sync::OnceLock<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerRefusal {
+    /// OS single sign-on may have picked the Windows account: show the account picker.
+    RetryWithoutOsSso,
+    /// The picker is behind us: the user chose the personal account.
+    FollowPersonal,
+}
+
+fn consumer_refusal(os_sso_refused: bool) -> ConsumerRefusal {
+    // Only Windows reads the marker: the Linux/macOS browser sign-in already follows the
+    // account, so a retry would change nothing there.
+    if cfg!(windows) && !os_sso_refused {
+        ConsumerRefusal::RetryWithoutOsSso
+    } else {
+        ConsumerRefusal::FollowPersonal
+    }
+}
+
 /// How long to wait before the next connect or refresh after `state`.
 fn retry_after(state: &ConnectionState) -> Duration {
     match state {
@@ -150,13 +227,27 @@ fn retry_after(state: &ConnectionState) -> Duration {
     }
 }
 
+pub(crate) fn live_start_refused(error: &chatsvc::Error) -> bool {
+    matches!(error, chatsvc::Error::Session(inner) if inner.refresh_refused())
+}
+
+/// What a sync that worked says about the connection: online, unless live updates are refused.
+fn connection_after_sync(live_refused: bool) -> ConnectionState {
+    if live_refused {
+        ConnectionState::LoginRequired
+    } else {
+        ConnectionState::Online
+    }
+}
+
 fn refresh_refused(error: &teams_core::Error) -> bool {
     matches!(error, teams_core::Error::Graph(graph::Error::Session(inner)) if inner.refresh_refused())
 }
 
-fn image_directory() -> Option<std::path::PathBuf> {
-    store::account::project_dirs()
-        .map(|directories| directories.data_local_dir().join(IMAGE_DIRECTORY))
+fn image_directory(account: &Account) -> Option<std::path::PathBuf> {
+    account
+        .data_local_dir()
+        .map(|folder| folder.join(IMAGE_DIRECTORY))
 }
 
 fn shorten(text: &str) -> String {
@@ -181,43 +272,87 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
 }
 
 pub fn start(
+    account: Account,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
     guest_tenant: Option<String>,
     refused_org: Option<String>,
+    presence: presence_link::Unregister,
 ) -> mpsc::UnboundedReceiver<BackendEvent> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    crate::runtime::handle().spawn(supervise(
+    start_with_context(
+        account,
         store,
         transport,
         ringable,
         activity,
         guest_tenant,
         refused_org,
-        sender,
-    ));
-    receiver
+        TeamsContext::Work,
+        presence,
+    )
 }
 
-async fn supervise(
+pub fn start_with_context(
+    account: Account,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
     guest_tenant: Option<String>,
     refused_org: Option<String>,
+    context: TeamsContext,
+    presence: presence_link::Unregister,
+) -> mpsc::UnboundedReceiver<BackendEvent> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    crate::runtime::handle().spawn(supervise(
+        account,
+        store,
+        transport,
+        ringable,
+        activity,
+        guest_tenant,
+        refused_org,
+        context,
+        presence,
+        sender,
+    ));
+    receiver
+}
+
+async fn supervise(
+    account: Account,
+    store: Arc<Store>,
+    transport: Arc<dyn Transport>,
+    ringable: bool,
+    activity: watch::Receiver<bool>,
+    guest_tenant: Option<String>,
+    refused_org: Option<String>,
+    context: TeamsContext,
+    presence: presence_link::Unregister,
     events: EventSender,
 ) {
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
+    if matches!(context, TeamsContext::Personal) {
+        crate::personal_sync::supervise_personal(store, transport, events).await;
+        return;
+    }
+    let refusal = RefusalOnce {
+        account: account.clone(),
+        handled: Arc::default(),
+    };
     let home = loop {
         match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
             Ok(session) => break session,
             Err(error) => {
                 let state = classify_session_error(&error);
+                let switch = matches!(state, ConnectionState::UnsupportedAccount);
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
+                if switch {
+                    refuse_consumer_token(&refusal, &events).await;
+                }
                 // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
                 tokio::time::sleep(wait).await;
             }
@@ -245,7 +380,7 @@ async fn supervise(
         SyncEngine::new(graph, store.clone())
             .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
     };
-    let engine = image_directory()
+    let engine = image_directory(&account)
         .and_then(|directory| {
             build()
                 .with_image_dir(&directory, IMAGE_CACHE_MAX_BYTES)
@@ -262,11 +397,13 @@ async fn supervise(
     tokio::spawn(forward_core_events(engine.clone(), events.clone()));
     let (nudge, nudges) = mpsc::unbounded_channel();
     let resend = Arc::new(Notify::new());
-    let link = presence_link::start(&session, activity.clone(), resend.clone());
+    let link = presence_link::start(&session, activity.clone(), resend.clone(), &presence);
     let live_retry = Arc::new(Notify::new());
     let _ = events.send(BackendEvent::LiveRetry(live_retry.clone()));
+    let live_refused = Arc::new(AtomicBool::new(false));
     tokio::spawn(realtime_loop(
         session.clone(),
+        refusal.clone(),
         engine.clone(),
         events.clone(),
         nudge,
@@ -274,13 +411,14 @@ async fn supervise(
         resend,
         link,
         live_retry,
+        live_refused.clone(),
     ));
     // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
     let open_guest = guest_tenant.map(|tenant| (tenant, home.clone()));
-    tokio::spawn(calendar_loop(home, store.clone(), events.clone()));
+    tokio::spawn(calendar_loop(account, home, store.clone(), events.clone()));
     tokio::spawn(pins_loop(session, events.clone()));
     tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(engine, events, nudges, open_guest).await;
+    refresh_loop(engine, refusal, events, nudges, open_guest, live_refused).await;
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
@@ -383,9 +521,11 @@ async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {
 /// `open_guest` is the open guest org's tenant id with the home session.
 async fn refresh_loop(
     engine: Arc<Engine>,
+    refusal: RefusalOnce,
     events: EventSender,
     mut nudges: mpsc::UnboundedReceiver<()>,
     open_guest: Option<(String, Session)>,
+    live_refused: Arc<AtomicBool>,
 ) {
     let mut interval = tokio::time::interval(REFRESH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -408,7 +548,12 @@ async fn refresh_loop(
                     tokio::spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
                 }
                 // Sidebar success proves the session works; folders can stall on a token wait and must not hold the banner.
-                let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
+                // Not while live updates are refused: chats can still load on access tokens that
+                // have not expired yet, and calling that online would hide the sign-in the session
+                // needs.
+                let _ = events.send(BackendEvent::Connection(connection_after_sync(
+                    live_refused.load(Ordering::SeqCst),
+                )));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
                 if let Err(error) = engine.refresh_folders().await {
                     crate::diagnostics::record(format!(
@@ -428,8 +573,12 @@ async fn refresh_loop(
                     continue;
                 }
                 let state = classify_core_error(&error);
+                let switch = matches!(state, ConnectionState::UnsupportedAccount);
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
+                if switch {
+                    refuse_consumer_token(&refusal, &events).await;
+                }
                 tokio::time::sleep(wait).await;
             }
         }
@@ -438,6 +587,7 @@ async fn refresh_loop(
 
 async fn realtime_loop(
     session: Session,
+    refusal: RefusalOnce,
     engine: Arc<Engine>,
     events: EventSender,
     nudge: mpsc::UnboundedSender<()>,
@@ -445,6 +595,7 @@ async fn realtime_loop(
     resend: Arc<Notify>,
     link: mpsc::UnboundedSender<LinkSignal>,
     live_retry: Arc<Notify>,
+    live_refused: Arc<AtomicBool>,
 ) {
     loop {
         let _ = events.send(BackendEvent::Live(LiveState::Connecting));
@@ -455,6 +606,10 @@ async fn realtime_loop(
         };
         match Realtime::start_with(&session, config).await {
             Ok(mut realtime) => {
+                // Signed in again: sync now, so the app shows itself online without waiting.
+                if live_refused.swap(false, Ordering::SeqCst) {
+                    let _ = nudge.send(());
+                }
                 loop {
                     let event = tokio::select! {
                         event = realtime.recv() => event,
@@ -490,6 +645,7 @@ async fn realtime_loop(
                             tokio::spawn(handle_message_event(
                                 engine.clone(),
                                 nudge.clone(),
+                                events.clone(),
                                 message,
                             ));
                         }
@@ -532,6 +688,21 @@ async fn realtime_loop(
             }
             Err(error) => {
                 crate::diagnostics::record(format!("live: start failed: {error}"));
+                // Microsoft refused the session's renewal: retrying every few seconds cannot heal
+                // it, a sign-in can, so the app asks for one (#297). A guest org's refusal has its
+                // own path in the sync loop. Any other failure clears the mark.
+                let refused = session.tenant().is_none() && live_start_refused(&error);
+                live_refused.store(refused, Ordering::SeqCst);
+                if refused {
+                    let _ = events.send(BackendEvent::Connection(ConnectionState::LoginRequired));
+                }
+                if session::is_consumer_token_refused(&error.to_string()) {
+                    let _ = events.send(BackendEvent::Connection(
+                        ConnectionState::UnsupportedAccount,
+                    ));
+                    // The work path cannot recover while this account stays signed in.
+                    refuse_consumer_token(&refusal, &events).await;
+                }
                 let _ = events.send(BackendEvent::Live(LiveState::Failed));
                 let _ = link.send(LinkSignal::Disconnected);
             }
@@ -600,6 +771,7 @@ pub enum RefreshPlan {
 async fn handle_message_event(
     engine: Arc<Engine>,
     nudge: mpsc::UnboundedSender<()>,
+    events: EventSender,
     event: MessageEvent,
 ) {
     let Some(plan) = refresh_plan(&event) else {
@@ -633,10 +805,36 @@ async fn handle_message_event(
         let _ = engine
             .fetch_until_cached(conversation_id, message_id, &ARRIVAL_RETRY_DELAYS)
             .await;
+        if let Ok(records) = engine
+            .store()
+            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
+            && let Some(record) = records.get(message_id)
+        {
+            let previews = arrival_previews(record);
+            if !previews.is_empty() {
+                let ready_at = Utc::now();
+                if (ready_at - record.created_at).num_seconds() >= 5 {
+                    crate::diagnostics::record(format!(
+                        "images: slow arrival, sent to notification {} ms, notification to preview request {} ms",
+                        (event.received_at - record.created_at).num_milliseconds(),
+                        (ready_at - event.received_at).num_milliseconds(),
+                    ));
+                }
+                let _ = events.send(BackendEvent::IncomingImages(previews));
+            }
+        }
     }
 }
 
-async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender) {
+fn arrival_previews(record: &store::MessageRecord) -> Vec<teams_core::ImageRef> {
+    teams_core::images(record)
+        .into_iter()
+        .filter(|image| chatsvc::is_inline_image_preview(&image.url))
+        .take(MAX_ARRIVAL_PREVIEWS)
+        .collect()
+}
+
+async fn calendar_loop(account: Account, session: Session, store: Arc<Store>, events: EventSender) {
     let calendar = Calendar::new(&session);
     let (nudge, mut nudges) = mpsc::unbounded_channel();
     let _ = events.send(BackendEvent::CalendarNudge(nudge));
@@ -662,7 +860,24 @@ async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender)
         deferred_fetch = None;
         last_fetch = Some(tokio::time::Instant::now());
         let (start, end) = fetch_window(Utc::now(), Local::now().offset().fix());
-        let accounts = store::load_calendar_accounts(&store);
+        let calendar_store = store.clone();
+        let accounts = match tokio::task::spawn_blocking(move || {
+            let accounts = store::load_calendar_accounts(&calendar_store);
+            if let Err(error) = store::finish_google_token_cleanup(&calendar_store) {
+                crate::diagnostics::record(format!(
+                    "calls: Google credential cleanup deferred: {error}"
+                ));
+            }
+            accounts
+        })
+        .await
+        {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                crate::diagnostics::record(format!("calls: calendar accounts not loaded: {error}"));
+                continue;
+            }
+        };
         let mut fetched_accounts = accounts.clone();
         let mut combined = Vec::new();
         let mut outlook_failed = false;
@@ -679,6 +894,7 @@ async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender)
             }
         }
         match crate::google_calendar_sync::fetch_google_events(
+            &account,
             &store,
             &mut fetched_accounts,
             start,
@@ -751,6 +967,47 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_refused_live_start_asks_for_sign_in_until_live_works_again() {
+        let refused = chatsvc::Error::Session(session::Error::NoFreshToken {
+            scope: "s".into(),
+            detail:
+                " (token refresh failed in teams: interaction_required: the refresh token expired)"
+                    .into(),
+        });
+        assert!(live_start_refused(&refused));
+        let waiting = chatsvc::Error::Session(session::Error::NoFreshToken {
+            scope: "s".into(),
+            detail: " [teams: https://teams.cloud.microsoft/]".into(),
+        });
+        assert!(!live_start_refused(&waiting));
+        assert!(!live_start_refused(&chatsvc::Error::UnexpectedAnswer(
+            "x".into()
+        )));
+        assert_eq!(connection_after_sync(true), ConnectionState::LoginRequired);
+        assert_eq!(connection_after_sync(false), ConnectionState::Online);
+    }
+
+    #[test]
+    fn arrival_previews_warm_only_a_bounded_set_of_teams_pictures() {
+        let host = "https://eu-api.asm.skype.com/v1/objects";
+        let mut html = format!(
+            "<img src='https://example.org/tracker'><img src='{host}/1/views/imgpsh_fullsize'>"
+        );
+        for id in 0..=MAX_ARRIVAL_PREVIEWS {
+            html.push_str(&format!("<img src='{host}/{id}/views/imgo'>"));
+        }
+        let record = store::MessageRecord {
+            body_html: html,
+            ..Default::default()
+        };
+        let previews = arrival_previews(&record);
+        assert_eq!(previews.len(), MAX_ARRIVAL_PREVIEWS);
+        for (id, preview) in previews.iter().enumerate() {
+            assert_eq!(preview.url, format!("{host}/{id}/views/imgo"));
+        }
+    }
 
     fn event(kind: EventKind, conversation: Option<&str>, message: Option<&str>) -> MessageEvent {
         MessageEvent {
@@ -872,6 +1129,15 @@ mod tests {
             retry_after(&ConnectionState::Failed("down".into())),
             Duration::from_secs(8)
         );
+    }
+
+    #[test]
+    fn a_refused_consumer_token_follows_the_account_once_os_sso_was_retried() {
+        assert_eq!(consumer_refusal(true), ConsumerRefusal::FollowPersonal);
+        #[cfg(windows)]
+        assert_eq!(consumer_refusal(false), ConsumerRefusal::RetryWithoutOsSso);
+        #[cfg(not(windows))]
+        assert_eq!(consumer_refusal(false), ConsumerRefusal::FollowPersonal);
     }
 
     #[test]

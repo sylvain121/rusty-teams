@@ -289,6 +289,8 @@ pub struct CallModel {
     pub output: DeviceChoice,
     pub devices: DeviceLists,
     pub local_speaking: bool,
+    /// Lit segments of the microphone level row, 0..=`mic_meter::SEGMENTS`.
+    pub mic_level: u8,
     pub remote_speaking: bool,
     pub speaking_mris: Vec<String>,
     pub connected_since: Option<Instant>,
@@ -360,6 +362,7 @@ impl CallModel {
             output: DeviceChoice::SystemDefault,
             devices: DeviceLists::default(),
             local_speaking: false,
+            mic_level: 0,
             remote_speaking: false,
             speaking_mris: Vec::new(),
             connected_since: None,
@@ -475,11 +478,22 @@ impl CallModel {
                 self.muted = muted;
                 if muted {
                     self.local_speaking = false;
+                    self.mic_level = 0;
                     self.local_detector.reset();
                 }
             }
             CallUpdate::Levels { local, remote } => {
                 self.local_speaking = !self.muted && self.local_detector.update(local);
+                // Nobody hears the microphone while muted, on hold or
+                // reconnecting, so the row stays dark although levels come.
+                let sending = !self.muted
+                    && self.hold == HoldState::Active
+                    && matches!(self.state, CallState::Connected { .. });
+                self.mic_level = if sending {
+                    crate::mic_meter::segments(local)
+                } else {
+                    0
+                };
                 self.remote_speaking = self.remote_detector.update(remote);
             }
             CallUpdate::Devices(devices) => self.devices = devices,
@@ -541,7 +555,14 @@ impl CallModel {
             CallUpdate::RecordingPending(pending) => self.record_pending = pending,
             CallUpdate::MeetingTenant(tenant) => self.meeting_tenant = Some(tenant),
             CallUpdate::ConsentRequired(required) => self.consent_required = required,
-            CallUpdate::Hold(hold) => self.hold = hold,
+            CallUpdate::Hold(hold) => {
+                self.hold = hold;
+                // Nobody hears the microphone on hold: the row goes dark at
+                // once, not with the next level tick.
+                if hold != HoldState::Active {
+                    self.mic_level = 0;
+                }
+            }
             CallUpdate::Health(health) => self.health.apply(health),
             CallUpdate::IncomingVideo(enabled) => self.health.incoming_video = enabled,
             CallUpdate::Whiteboard(share) => self.whiteboard = share,
@@ -618,6 +639,7 @@ impl CallModel {
 
     fn silence(&mut self) {
         self.local_speaking = false;
+        self.mic_level = 0;
         self.remote_speaking = false;
         self.speaking_mris.clear();
         self.local_detector.reset();
@@ -732,8 +754,14 @@ impl CallModel {
                 .any(|tile| !before.contains(&tile.mri))
     }
 
+    /// Organizers, co-organizers and presenters admit from the lobby, as Teams does with its
+    /// default meeting option ("Who can admit from the lobby": organizers and presenters).
+    /// Attendees do not. Where the organizer limited it to organizers, the server refuses a
+    /// presenter's admit.
     pub fn can_admit(&self) -> bool {
-        self.can_manage() && self.is_live() && !self.lobby
+        (self.can_manage() || self.own_role == Some(MeetingRole::Presenter))
+            && self.is_live()
+            && !self.lobby
     }
 
     pub fn is_pinned(&self, mri: &str) -> bool {
@@ -1211,6 +1239,12 @@ impl CallModel {
         !self.cameras.is_empty()
     }
 
+    /// The camera choice the camera menu ticks: a saved camera that is not
+    /// in the list runs as the default camera, so the default is ticked.
+    pub fn camera_in_use(&self) -> DeviceChoice {
+        calling::camera::camera_present_or_default(&self.cameras, &self.camera)
+    }
+
     pub fn can_share(&self) -> bool {
         self.is_live() && (self.uses_portal_picker() || !self.share_sources.is_empty())
     }
@@ -1233,10 +1267,13 @@ impl CallModel {
             .collect()
     }
 
+    /// The latest thumbnail of a screen or window. Matched by id and kind, not title, so an open
+    /// share menu still finds it after the window's title changed.
     pub fn share_thumbnail(&self, source: &ShareSource) -> Option<Arc<gpui_kit::RenderImage>> {
         self.share_thumbnails
             .iter()
-            .find(|(known, _)| known == source)
+            .rev()
+            .find(|(known, _)| known.id == source.id && known.kind == source.kind)
             .map(|(_, image)| image.clone())
     }
 
@@ -1282,6 +1319,19 @@ pub fn ended_notice(reason: &EndReason, elapsed: Option<Duration>, peer_name: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_camera_menu_ticks_the_default_camera_when_the_saved_one_is_gone() {
+        let mut model = CallModel::test();
+        model.camera = DeviceChoice::Device("0x1100000046d0892".into());
+        model.apply(CallUpdate::Cameras(vec![CameraDevice {
+            key: "0x8020000005ac8514".into(),
+            name: "Camera".into(),
+        }]));
+        assert_eq!(model.camera_in_use(), DeviceChoice::SystemDefault);
+        model.camera = DeviceChoice::Device("0x8020000005ac8514".into());
+        assert_eq!(model.camera_in_use(), model.camera);
+    }
 
     fn audio(index: u16, guid: &str, name: &str) -> calling::AudioDevice {
         calling::AudioDevice {
@@ -1410,6 +1460,59 @@ mod tests {
             remote: 0.0,
         });
         assert!(model.local_speaking);
+    }
+
+    #[test]
+    fn the_mic_level_follows_the_local_level_and_drops_on_mute() {
+        let mut model = connected_model();
+        model.apply(CallUpdate::Levels {
+            local: 0.1,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, crate::mic_meter::segments(0.1));
+        assert!(model.mic_level > 0);
+        model.apply(CallUpdate::Muted(true));
+        assert_eq!(model.mic_level, 0);
+        model.apply(CallUpdate::Levels {
+            local: 0.1,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, 0);
+        model.apply(CallUpdate::Muted(false));
+        model.apply(CallUpdate::Levels {
+            local: 1.0,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, crate::mic_meter::SEGMENTS);
+        model.apply(CallUpdate::State(CallState::Reconnecting {
+            since: Instant::now(),
+        }));
+        assert_eq!(model.mic_level, 0);
+        model.apply(CallUpdate::Levels {
+            local: 1.0,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, 0, "no level while reconnecting");
+    }
+
+    #[test]
+    fn the_mic_level_stays_dark_on_hold() {
+        let mut model = connected_model();
+        model.apply(CallUpdate::Levels {
+            local: 1.0,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, crate::mic_meter::SEGMENTS);
+        model.apply(CallUpdate::Hold(HoldState::Local));
+        assert_eq!(
+            model.mic_level, 0,
+            "dark at once when the call goes on hold"
+        );
+        model.apply(CallUpdate::Levels {
+            local: 1.0,
+            remote: 0.0,
+        });
+        assert_eq!(model.mic_level, 0);
     }
 
     #[test]
@@ -2121,6 +2224,29 @@ mod tests {
             true,
         )]));
         assert!(!guest.someone_entered_the_lobby(&empty));
+    }
+
+    #[test]
+    fn a_presenter_admits_from_the_lobby_and_an_attendee_does_not() {
+        for (role, admits) in [
+            (MeetingRole::Presenter, true),
+            (MeetingRole::Attendee, false),
+        ] {
+            let mut model = meeting_with_me();
+            model.apply(CallUpdate::State(CallState::Connected {
+                since: Instant::now(),
+            }));
+            let empty = model.lobby_mris();
+            model.apply(CallUpdate::Roster(vec![
+                RosterEntry {
+                    role: Some(role),
+                    ..entry("8:orgid:me", "Me", false, false)
+                },
+                entry("8:orgid:g1", "Gast Eins", false, true),
+            ]));
+            assert_eq!(model.can_admit(), admits, "{role:?}");
+            assert_eq!(model.someone_entered_the_lobby(&empty), admits, "{role:?}");
+        }
     }
 
     #[test]

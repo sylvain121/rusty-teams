@@ -113,8 +113,8 @@ impl ConversationView {
             .current
             .as_ref()
             .map_or("", |current| current.title.as_str());
-        let row = self.header_width(window) - 2. * super::HEADER_PADDING;
-        let available = if self.tabs_below_title(window) {
+        let row = self.header_width(window, cx) - 2. * super::HEADER_PADDING;
+        let available = if self.tabs_below_title(window, cx) {
             row
         } else {
             row - super::HEADER_LEAD_SIZE - 2. * super::HEADER_GAP - header_title_width(title)
@@ -337,7 +337,15 @@ impl ConversationView {
                     self.shared.new_folder_open = false;
                     self.load_library(cx);
                 } else {
-                    self.download_library_entry(&conversation_id, &entry, cx);
+                    let card = file_card(&entry);
+                    let source = DownloadSource::Library(library_file(
+                        &entry,
+                        self.shared.listed_at,
+                        Instant::now(),
+                    ));
+                    if !self.preview_file(card.clone(), source.clone(), LIBRARY_KEY, window, cx) {
+                        self.activate_file(&conversation_id, LIBRARY_KEY, card, source, cx);
+                    }
                 }
             }
             SharedCommand::OpenInBrowser(index) => {
@@ -371,13 +379,23 @@ impl ConversationView {
                     return;
                 };
                 match item.content {
-                    SharedContent::File(card) => self.activate_file(
-                        &conversation_id,
-                        &item.message_id,
-                        card,
-                        DownloadSource::Share,
-                        cx,
-                    ),
+                    SharedContent::File(card) => {
+                        if !self.preview_file(
+                            card.clone(),
+                            DownloadSource::Share,
+                            &item.message_id,
+                            window,
+                            cx,
+                        ) {
+                            self.activate_file(
+                                &conversation_id,
+                                &item.message_id,
+                                card,
+                                DownloadSource::Share,
+                                cx,
+                            )
+                        }
+                    }
                     SharedContent::Link(url) => app_base::open_link::open_url(cx, &url),
                 }
             }

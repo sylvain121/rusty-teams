@@ -62,6 +62,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         .w_full()
         .child(caption(tr("settings.caption.system")))
         .children(startup_rows(center, cx))
+        .child(reopen_row(app, cx))
         .child(settings_toggle(
             center,
             (
@@ -85,6 +86,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
             ))
         })
         .child(confirm_quit_row(app, cx))
+        .child(ask_where_row(app, cx))
         .children(external_browser_rows(app, cx))
         .children(install_rows(cx))
         .children(update_rows(cx))
@@ -148,6 +150,40 @@ fn confirm_quit_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
     )
     .on_click(move |_, window, _| {
         crate::quit::save_confirm(&store, !enabled);
+        window.refresh();
+    })
+}
+
+/// Local database, per account and org, like the view it brings back.
+fn reopen_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
+    let store = app.read(cx).store.clone();
+    let enabled = crate::reopen_view::load_reopen(&store);
+    toggle_row(
+        "settings-reopen-last-view",
+        tr("settings.general.reopen_last_view"),
+        tr("settings.general.reopen_last_view_detail"),
+        theme::text_muted(),
+        enabled,
+    )
+    .on_click(move |_, window, _| {
+        crate::reopen_view::save_reopen(&store, !enabled);
+        window.refresh();
+    })
+}
+
+/// Local database, like the quit question. Teams has it under Files and links.
+fn ask_where_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
+    let store = app.read(cx).store.clone();
+    let enabled = app_base::downloads::load_ask_where(&store);
+    toggle_row(
+        "settings-ask-where-to-save",
+        tr("settings.general.ask_where_to_save"),
+        tr("settings.general.ask_where_to_save_detail"),
+        theme::text_muted(),
+        enabled,
+    )
+    .on_click(move |_, window, _| {
+        app_base::downloads::save_ask_where(&store, !enabled);
         window.refresh();
     })
 }

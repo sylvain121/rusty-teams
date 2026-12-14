@@ -2,7 +2,7 @@ use serde_json::json;
 use teams_core::{
     AdaptiveCard, CardAction, CardActionIcon, CardActionKind, CardElement, ColumnWidth,
     ExecuteTrigger, IconSize, ImageSize, Span, TextColor, TextSize, ToggleTarget,
-    VerticalAlignment, card_content_text,
+    VerticalAlignment, card_content_text, is_account_image_url,
 };
 
 fn digest_card() -> String {
@@ -114,7 +114,7 @@ fn plain_submit_sends_its_data_as_a_message_back() {
         {"type": "Action.Submit", "title": "Unwatch", "data": {"type": "unwatch", "page": "p1"}}
     ]));
     let payload = actions[0].invoke_payload().unwrap();
-    assert_eq!(payload.name, "messageback");
+    assert_eq!(payload.name.as_deref(), Some("messageback"));
     assert_eq!(payload.value, json!({"type": "unwatch", "page": "p1"}));
 }
 
@@ -124,7 +124,7 @@ fn task_fetch_submit_wraps_data_without_the_teams_settings() {
         {"type": "Action.Submit", "title": "Bell", "data": {"cardType": "n", "msteams": {"type": "task/fetch"}}}
     ]));
     let payload = actions[0].invoke_payload().unwrap();
-    assert_eq!(payload.name, "task/fetch");
+    assert_eq!(payload.name.as_deref(), Some("task/fetch"));
     assert_eq!(
         payload.value,
         json!({"data": {"cardType": "n", "type": "task/fetch"}, "context": {"theme": "dark"}})
@@ -139,8 +139,8 @@ fn message_back_and_im_back_send_the_teams_value() {
     ]));
     let first = actions[0].invoke_payload().unwrap();
     assert_eq!(
-        (first.name.as_str(), first.value),
-        ("messageback", json!({"k": 1}))
+        (first.name.as_deref(), first.value),
+        (Some("messageback"), json!({"k": 1}))
     );
     let second = actions[1].invoke_payload().unwrap();
     assert_eq!(second.value, json!({"msteams": {"type": "imBack"}, "k": 2}));
@@ -153,7 +153,7 @@ fn execute_action_carries_verb_id_and_data() {
         {"type": "Action.Execute", "title": "No verb"}
     ]));
     let payload = actions[0].invoke_payload().unwrap();
-    assert_eq!(payload.name, "adaptiveCard/action");
+    assert_eq!(payload.name.as_deref(), Some("adaptiveCard/action"));
     assert_eq!(
         payload.value,
         json!({
@@ -348,7 +348,7 @@ fn execute_payload_carries_the_trigger() {
     let refresh = refresh_card(None).refresh.unwrap();
     assert_eq!(refresh.action.payload().value["trigger"], "manual");
     let automatic = refresh.action.payload_for(ExecuteTrigger::Automatic);
-    assert_eq!(automatic.name, "adaptiveCard/action");
+    assert_eq!(automatic.name.as_deref(), Some("adaptiveCard/action"));
     assert_eq!(automatic.value["trigger"], "automatic");
 }
 
@@ -381,7 +381,7 @@ fn other_invoke_submits_send_the_value_named_by_its_type() {
         {"type": "Action.Submit", "title": "Go", "data": {"msteams": {"type": "invoke", "value": {"type": "custom/thing", "payload": 1}}}}
     ]));
     let payload = actions[0].invoke_payload().unwrap();
-    assert_eq!(payload.name, "custom/thing");
+    assert_eq!(payload.name.as_deref(), Some("custom/thing"));
     assert_eq!(payload.value, json!({"type": "custom/thing", "payload": 1}));
 }
 
@@ -546,4 +546,97 @@ fn mentions_and_italic_survive_in_text_fact_and_rich_text() {
             }
         ])]
     );
+}
+
+fn image_at(card: &AdaptiveCard, index: usize) -> &teams_core::CardImage {
+    let CardElement::Image(image) = &card.items[index].element else {
+        panic!("image")
+    };
+    image
+}
+
+#[test]
+fn image_sizes_read_pixels_legacy_pixel_fields_and_skip_auto_heights() {
+    let card = parse(json!({"body": [
+        {"type": "Image", "url": "https://img.example/a.png", "width": "120px", "height": "8px"},
+        {"type": "Image", "url": "https://img.example/b.png", "pixelWidth": 200, "pixelHeight": 10},
+        {"type": "Image", "url": "https://img.example/c.png", "width": "64px", "pixelWidth": 200},
+        {"type": "Image", "url": "https://img.example/d.png", "size": "stretch", "height": "auto"},
+        {"type": "Image", "url": "https://img.example/e.png", "height": "stretch"},
+        {"type": "Image", "url": "https://img.example/f.png", "size": "stretch"}
+    ]}));
+    let sizes: Vec<_> = (0..6)
+        .map(|index| {
+            let image = image_at(&card, index);
+            (image.width, image.height)
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            (Some(120.), Some(8.)),
+            (Some(200.), Some(10.)),
+            (Some(64.), None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ]
+    );
+    assert_eq!(image_at(&card, 5).size, ImageSize::Stretch);
+}
+
+#[test]
+fn image_urls_cover_sets_columns_containers_tables_carousels_and_show_cards() {
+    let card = parse(json!({
+        "body": [
+            {"type": "Image", "url": "https://img.example/a.png"},
+            {"type": "ImageSet", "images": [{"type": "Image", "url": "https://img.example/b.png"}]},
+            {"type": "ColumnSet", "columns": [{"type": "Column", "items": [
+                {"type": "Image", "url": "https://img.example/c.png"}
+            ]}]},
+            {"type": "ActionSet", "actions": [{"type": "Action.ShowCard", "title": "More", "card": {
+                "body": [{"type": "Image", "url": "https://img.example/d.png"}]
+            }}]},
+            {"type": "Container", "items": [
+                {"type": "Image", "url": "https://img.example/f.png"}
+            ]},
+            {"type": "Table", "columns": [{"width": 1}], "rows": [{"type": "TableRow", "cells": [
+                {"type": "TableCell", "items": [{"type": "Image", "url": "https://img.example/g.png"}]}
+            ]}]},
+            {"type": "Carousel", "pages": [{"type": "CarouselPage", "items": [
+                {"type": "Image", "url": "https://img.example/h.png"}
+            ]}]}
+        ],
+        "actions": [{"type": "Action.ShowCard", "title": "Results", "card": {
+            "body": [{"type": "Image", "url": "https://img.example/e.png"}],
+            "actions": [{"type": "Action.ShowCard", "title": "Details", "card": {
+                "body": [{"type": "Image", "url": "https://img.example/i.png"}]
+            }}]
+        }}]
+    }));
+    assert_eq!(
+        card.image_urls(),
+        [
+            "https://img.example/a.png",
+            "https://img.example/b.png",
+            "https://img.example/c.png",
+            "https://img.example/d.png",
+            "https://img.example/f.png",
+            "https://img.example/g.png",
+            "https://img.example/h.png",
+            "https://img.example/e.png",
+            "https://img.example/i.png",
+        ]
+    );
+}
+
+#[test]
+fn proxied_and_ams_card_images_need_the_account() {
+    assert!(is_account_image_url(
+        "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fforms.office.com%2Fimages%2Fpercentagebar.png&v=1"
+    ));
+    assert!(is_account_image_url(
+        "https://eu-api.asm.skype.com/v1/objects/0-example/views/imgo"
+    ));
+    assert!(!is_account_image_url("https://img.example/bar.png"));
 }

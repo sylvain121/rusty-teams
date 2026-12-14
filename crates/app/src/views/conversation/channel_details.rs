@@ -11,31 +11,23 @@ use teams_core::FileKind;
 use super::{ChannelPane, ConversationView};
 use crate::app_state::Selection;
 use crate::channel_files::{SharedContent, SharedItem};
+use crate::chat_members::{MemberRow, member_rows};
 use crate::find_in_chat::FIND_IN_CHANNEL;
 use crate::format;
+use crate::i18n::tr;
 use crate::rows::reply_excerpt;
 use crate::theme;
 use crate::views::attachments::file_badge;
-use crate::views::avatar::person_avatar;
+use crate::views::avatar::{person_avatar, with_presence};
+use crate::views::profile_card::opens_profile;
 use crate::views::scroll_edge::with_top_edge;
 
 pub const CHANNEL_DETAILS_TAG: &str = "shell/islands/main/channel-details";
 pub const CHANNEL_DETAILS_BUTTON: &str = "shell/islands/main/channel-details-button";
 pub const CHANNEL_DETAILS_PINNED_TAG: &str = "shell/islands/main/channel-details/pinned";
 pub const CHANNEL_DETAILS_SHARED_TAG: &str = "shell/islands/main/channel-details/shared";
+pub const CHANNEL_DETAILS_PEOPLE_TAG: &str = "shell/islands/main/channel-details/people";
 const CHANNEL_DETAILS_SCROLL_DIVIDER: &str = "shell/islands/main/channel-details/divider-scroll";
-const OPEN_LABEL: &str = "Open channel details";
-const CLOSE_LABEL: &str = "Close channel details";
-const OPEN_CHAT_LABEL: &str = "Open chat details";
-const CLOSE_CHAT_LABEL: &str = "Close chat details";
-const CHAT_DETAILS_TITLE: &str = "In this chat";
-const PINNED_TITLE: &str = "Pinned";
-const SHARED_TITLE: &str = "Shared";
-const SEE_ALL_SHARED_ARIA: &str = "See all shared files";
-const SEE_ALL_LABEL: &str = "See all";
-const SEE_ALL_ARIA: &str = "See all pinned posts";
-const BACK_LABEL: &str = "Back";
-const FALLBACK_PREVIEW: &str = "Pinned post";
 const PANE_WIDTH: f32 = 320.;
 const PANE_PADDING: f32 = 16.;
 const HEADER_HEIGHT: f32 = 48.;
@@ -43,6 +35,8 @@ const BUTTON_SIZE: f32 = 32.;
 const ITEM_AVATAR: f32 = 24.;
 const COLLAPSED_PIN_COUNT: usize = 3;
 const SHARED_FILE_COUNT: usize = 3;
+/// Teams' chat details list up to seven people before See all.
+const COLLAPSED_PEOPLE_COUNT: usize = 7;
 
 pub(super) struct PinnedPostItem {
     pub message_id: String,
@@ -57,7 +51,7 @@ pub(super) fn pinned_post_item(message_id: &str, record: Option<&MessageRecord>)
         return PinnedPostItem {
             message_id: message_id.to_owned(),
             author_id: None,
-            title: FALLBACK_PREVIEW.to_owned(),
+            title: tr("conversation.details.pinned_post"),
             byline: String::new(),
         };
     };
@@ -139,11 +133,17 @@ impl ConversationView {
         }
     }
 
-    pub(super) fn details_labels(&self) -> (&'static str, &'static str) {
+    pub(super) fn details_labels(&self) -> (String, String) {
         if self.details_channel_id().is_some() {
-            (OPEN_LABEL, CLOSE_LABEL)
+            (
+                tr("conversation.details.open_channel"),
+                tr("conversation.details.close_channel"),
+            )
         } else {
-            (OPEN_CHAT_LABEL, CLOSE_CHAT_LABEL)
+            (
+                tr("conversation.details.open_chat"),
+                tr("conversation.details.close_chat"),
+            )
         }
     }
 
@@ -185,6 +185,7 @@ impl ConversationView {
     pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) {
         self.channel_details_open = !self.channel_details_open;
         self.pinned_posts_expanded = false;
+        self.details_people_expanded = false;
         if self.channel_details_open {
             self.find_panel = None;
             self.find_subscription = None;
@@ -218,7 +219,7 @@ impl ConversationView {
         let shown = shown_pin_count(items.len(), expanded);
         let has_more = items.len() > shown;
         let title = if is_chat {
-            CHAT_DETAILS_TITLE.to_owned()
+            tr("conversation.details.in_this_chat")
         } else {
             self.current
                 .as_ref()
@@ -231,13 +232,59 @@ impl ConversationView {
             .px(px(PANE_PADDING))
             .pb(px(PANE_PADDING))
             .gap(px(4.));
+        let people = if is_chat && !expanded {
+            state
+                .sidebar
+                .chats
+                .iter()
+                .find(|chat| chat.id == channel_id)
+                .map(|chat| member_rows(chat, directory.me.as_ref()))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut wanted_people: Vec<String> = Vec::new();
+        if !people.is_empty() {
+            let shown_people = shown_people_count(people.len(), self.details_people_expanded);
+            // Status and photos of the listed people, asked for once the pane is drawn.
+            wanted_people = people
+                .iter()
+                .take(shown_people)
+                .filter_map(|person| person.user_id.clone())
+                .collect();
+            let mut section = v_flex()
+                .w_full()
+                .gap(px(4.))
+                .debug_selector(|| CHANNEL_DETAILS_PEOPLE_TAG.into())
+                .child(section_title(format!(
+                    "{} ({})",
+                    tr("conversation.details.people"),
+                    people.len()
+                )));
+            for (index, person) in people.iter().take(shown_people).enumerate() {
+                section = section.child(self.person_row(index, person, directory));
+            }
+            if people.len() > shown_people {
+                section = section.child(
+                    Button::new("channel-details-see-all-people")
+                        .ghost()
+                        .label(tr("conversation.details.see_all"))
+                        .tooltip(tr("conversation.details.see_all_people"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.details_people_expanded = true;
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(section);
+        }
         if !items.is_empty() {
             let mut section = v_flex()
                 .w_full()
                 .gap(px(4.))
                 .debug_selector(|| CHANNEL_DETAILS_PINNED_TAG.into());
             if !expanded {
-                section = section.child(section_title(PINNED_TITLE));
+                section = section.child(section_title(tr("conversation.details.pinned")));
             }
             for item in items.iter().take(shown) {
                 section = section.child(self.pinned_post_row(&channel_id, item, directory, cx));
@@ -246,8 +293,8 @@ impl ConversationView {
                 section = section.child(
                     Button::new("channel-details-see-all-pins")
                         .ghost()
-                        .label(SEE_ALL_LABEL)
-                        .tooltip(SEE_ALL_ARIA)
+                        .label(tr("conversation.details.see_all"))
+                        .tooltip(tr("conversation.details.see_all_pinned"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pinned_posts_expanded = true;
                             cx.notify();
@@ -262,7 +309,7 @@ impl ConversationView {
                 .w_full()
                 .gap(px(4.))
                 .debug_selector(|| CHANNEL_DETAILS_SHARED_TAG.into())
-                .child(section_title(SHARED_TITLE));
+                .child(section_title(tr("conversation.tab.shared")));
             for row in &shared_rows {
                 section = section.child(self.shared_file_row(&channel_id, row, cx));
             }
@@ -270,14 +317,23 @@ impl ConversationView {
                 section = section.child(
                     Button::new("channel-details-see-all-shared")
                         .ghost()
-                        .label(SEE_ALL_LABEL)
-                        .tooltip(SEE_ALL_SHARED_ARIA)
+                        .label(tr("conversation.details.see_all"))
+                        .tooltip(tr("conversation.details.see_all_shared"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.select_pane(ChannelPane::Shared, cx);
                         })),
                 );
             }
             body = body.child(section);
+        }
+        if !wanted_people.is_empty() {
+            let app = self.app.clone();
+            cx.defer(move |cx| {
+                app.update(cx, |state, cx| {
+                    state.request_avatars(wanted_people.clone(), cx);
+                    state.request_presence(wanted_people, cx);
+                });
+            });
         }
         let header = if expanded {
             h_flex()
@@ -288,13 +344,13 @@ impl ConversationView {
                         .ghost()
                         .size(px(BUTTON_SIZE))
                         .rounded(px(8.))
-                        .tooltip(BACK_LABEL)
+                        .tooltip(tr("conversation.details.back"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pinned_posts_expanded = false;
                             cx.notify();
                         })),
                 )
-                .child(header_title(PINNED_TITLE.to_owned()))
+                .child(header_title(tr("conversation.details.pinned")))
         } else {
             h_flex().child(header_title(title))
         };
@@ -327,6 +383,7 @@ impl ConversationView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.channel_details_open = false;
                                             this.pinned_posts_expanded = false;
+                                            this.details_people_expanded = false;
                                             cx.notify();
                                         })),
                                 ),
@@ -404,6 +461,81 @@ impl ConversationView {
 }
 
 impl ConversationView {
+    fn person_row(
+        &self,
+        index: usize,
+        person: &MemberRow,
+        directory: &crate::data::Directory,
+    ) -> AnyElement {
+        let user_id = person.user_id.clone();
+        let avatar = person_avatar(directory, user_id.as_deref(), &person.name, ITEM_AVATAR);
+        let (avatar, status) = match user_id.as_deref() {
+            Some(id) => {
+                let presence = directory.presence_of(id);
+                (
+                    with_presence(avatar, presence, ITEM_AVATAR, theme::surface())
+                        .into_any_element(),
+                    directory.status_label(id, presence).to_owned(),
+                )
+            }
+            None => (avatar, String::new()),
+        };
+        let subline = if person.is_self {
+            tr("common.you")
+        } else {
+            status
+        };
+        let opens_chat = user_id.filter(|_| !person.is_self);
+        h_flex()
+            .id(("channel-details-person", index))
+            .w_full()
+            .p(px(8.))
+            .gap(px(10.))
+            .items_center()
+            .rounded(px(8.))
+            .child(
+                opens_profile(
+                    div()
+                        .id(("channel-details-person-avatar", index))
+                        .flex_none(),
+                    person.user_id.as_deref(),
+                )
+                .child(avatar),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(theme::text())
+                            .child(person.name.clone()),
+                    )
+                    .when(!subline.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(subline),
+                        )
+                    }),
+            )
+            // A click on someone else opens your chat with them; the avatar opens the profile card.
+            .when_some(opens_chat, |row, user_id| {
+                let app = self.app.clone();
+                row.cursor_pointer()
+                    .hover(|row| row.bg(theme::row_hover()))
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+                    })
+            })
+            .into_any_element()
+    }
+
     fn shared_file_row(
         &self,
         channel_id: &str,
@@ -453,7 +585,15 @@ impl ConversationView {
     }
 }
 
-fn section_title(text: &'static str) -> Div {
+fn shown_people_count(total: usize, expanded: bool) -> usize {
+    if expanded {
+        total
+    } else {
+        total.min(COLLAPSED_PEOPLE_COUNT)
+    }
+}
+
+fn section_title(text: String) -> Div {
     div()
         .py(px(8.))
         .text_size(px(14.))
@@ -480,8 +620,9 @@ mod tests {
 
     use teams_core::{FileCard, FileKind};
 
-    use super::{FALLBACK_PREVIEW, pinned_post_item, shared_file_rows, shown_pin_count};
+    use super::{pinned_post_item, shared_file_rows, shown_pin_count};
     use crate::channel_files::{SharedContent, SharedItem};
+    use crate::i18n::tr;
 
     fn record(subject: Option<&str>) -> MessageRecord {
         MessageRecord {
@@ -512,10 +653,19 @@ mod tests {
 
     #[test]
     fn an_uncached_post_keeps_its_place_with_a_fallback() {
+        let _guard = crate::i18n::locale_test_lock();
+        app_base::ui_locale::apply_locale("en");
         let item = pinned_post_item("9", None);
         assert_eq!(item.message_id, "9");
-        assert_eq!(item.title, FALLBACK_PREVIEW);
+        assert_eq!(item.title, "Pinned post");
         assert!(item.byline.is_empty());
+    }
+
+    #[test]
+    fn seven_people_show_until_see_all() {
+        assert_eq!(super::shown_people_count(3, false), 3);
+        assert_eq!(super::shown_people_count(12, false), 7);
+        assert_eq!(super::shown_people_count(12, true), 12);
     }
 
     #[test]

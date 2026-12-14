@@ -4,6 +4,7 @@ meta:
 common:
   cancel: Cancel
   save: Save
+  upload: Upload
   close: Close
   delete: Delete
   ok: OK
@@ -32,6 +33,9 @@ notice:
   generic_detail: "Something went wrong: %{detail}"
   refused_org_no_sign_in: "%{name} asks for a sign-in that Rusty Teams cannot show here yet, so your home organization is open"
   refused_org: "Sign-in to %{name} did not finish, so your home organization is open. Switch to %{name} again to retry."
+  personal_reaction_unavailable: "Not available on personal Teams Free yet: reaction not sent"
+  personal_delete_unavailable: "Not available on personal Teams Free yet: message not deleted"
+  personal_reply_unavailable: "Not available on personal Teams Free yet: only plain chat messages can be sent"
 settings:
   search:
     no_results: No settings found
@@ -97,7 +101,6 @@ settings:
     language: LANGUAGE
     regional_format: REGIONAL FORMAT
     theme: THEME
-    app_icon: APP ICON
     appearance_and_sound: APPEARANCE AND SOUND
     sound: SOUND
   calendar:
@@ -178,6 +181,8 @@ settings:
     weekend_detail: What Today shows in Work week when today is not a work day
     weekend_next: Show next week
     weekend_this: Show this week
+    open_expanded: Open meeting details in the full view
+    open_expanded_detail: A click on a meeting skips the small card
     work_hours_not_saved: Work hours were not saved to your mailbox.
     connect_in_settings: Connect Google in Settings › Calendar
     google_label: Google
@@ -189,6 +194,8 @@ settings:
   general:
     auto_start: Auto-start Teams
     open_in_background: Open application in background
+    reopen_last_view: "Reopen where you left off"
+    reopen_last_view_detail: "Opens the last chat, channel or view when the app starts. Off starts on Chat. Applies to this organization only"
     show_in_tray: Show icon in the tray
     show_in_tray_detail: "In the macOS menu bar or the system tray. Without it, closing the window quits the app"
     close_to_tray: "On close, keep the application running"
@@ -196,6 +203,8 @@ settings:
     confirm_quit_in_call: Ask before quitting during a call
     confirm_quit_in_call_detail: Asks before Quit or closing the window ends a running call
     confirm_quit_in_call_detail_macos: "Asks before ⌘Q, Quit in the menu bar or closing the window ends a running call"
+    ask_where_to_save: Always ask where to save files
+    ask_where_to_save_detail: Shows a save dialog for each file you download. Off saves to your Downloads folder
     sign_in_browser: Teams session browser
     sign_in_browser_detail: "Teams runs in its own profile of this browser, hidden after sign-in. Automatic takes your default browser if it is Chromium- or Firefox-based. Changing it restarts the app."
     sign_in_browser_automatic: Automatic
@@ -244,9 +253,6 @@ settings:
     theme_light: Light
     theme_dark: Dark
     theme_high_contrast: High contrast
-    app_icon: App icon
-    app_icon_detail_windows: "Shown in the title bar, taskbar and tray. Pinned shortcuts keep the icon of the .exe"
-    app_icon_detail: "Shown in the title bar, taskbar and tray"
     language:
       title: Language
       detail: Language for Rusty Teams and controls
@@ -344,6 +350,16 @@ notify:
   video: Video
   join: Join
   snooze: Snooze
+  reply_placeholder: Reply ...
+  mention: Mention
+  new_count: "%{count} new"
+  hint_send: send
+  hint_new_line: new line
+  hint_close: close
+  sent_to: "Sent to %{name}"
+  could_not_send: "Couldn't send"
+  hide_all: Hide all
+  more_waiting: "%{count} more waiting"
 install:
   title: Install Rusty Teams?
   body: "Put Rusty Teams into %{folder} and add it to the application menu?"
@@ -491,6 +507,7 @@ calls:
     camera_on_first: Turn your camera on first
     noise_suppression: Noise suppression
     music_mode: Music mode
+    mic_level: Microphone level
     push_to_talk: Unmuted - release Ctrl+Space to mute
     hand_raised: Hand raised
     hand_position: "Hand %{position}"
@@ -545,13 +562,18 @@ calls:
     details: Details
     details_placeholder: Add details
     teams_link_added: Teams meeting link is added
+    show_as: Show as
+    show_as_free: Free
+    show_as_working_elsewhere: Working elsewhere
+    show_as_tentative: Tentative
+    show_as_busy: Busy
+    show_as_out_of_office: Out of office
 calendar:
   peek:
     all_day: All day
     teams_meeting: Microsoft Teams meeting
     google_meet: Google Meet
     series: Series
-    invited_you: "%{name} invited you."
     accepted: Accepted
     declined: Declined
     tentative: Tentative
@@ -565,6 +587,11 @@ calendar:
     entire_series: Entire series
     join_link: Join link
     tracking: Tracking
+    rsvp: RSVP
+    accepted_of: "%{accepted} of %{total} accepted"
+    you_responded: You responded "%{reply}"
+    more_people: "and %{count} more"
+    attendees: Attendees
     organizer: Organizer
     required: Required
     optional: Optional
@@ -656,6 +683,14 @@ agents:
     start: Start
     message_placeholder: Type the message to send
     chat_invisible: "Agents can't see this chat yet."
+    extra_placeholder: "e.g. only the backend, open a PR when done"
+    action_default: action default
+    from_session: from session
+    other_distro: That folder is in a different WSL distro than the agent
+  panel:
+    empty: No agent runs yet. Hover a message and click the robot button.
+    running: Running
+    show: Show
   settings:
     note: "Agents get the message, its sender and up to 20 earlier messages. Nothing is sent to Teams without you."
     on_this_computer: ON THIS COMPUTER
@@ -669,6 +704,16 @@ agents:
     new_action: New action
     custom_agent: Custom agent
     unknown_agent: Unknown agent
+  run:
+    open_session: Open session
+    log: Log
+    failed: Failed
+    stopped: Stopped
+    no_output: No output
+    no_steps: No steps yet
+  toast:
+    open_chat: Open chat
+    review: Review
 auth:
   sign_in: Sign in
   splash:
@@ -694,12 +739,23 @@ auth:
     personal_account_unsupported: Personal Microsoft accounts are not supported yet. Sign in with a work or school account. The app checks again once a minute.
     live_unavailable: Live updates unavailable
     last_synced: "Last synced %{time}"
+  email_prompt:
+    title: Sign in to Teams
+    hint: Enter your email so the app can tell a work or school account from a personal one.
+    placeholder: Email address
+    continue: Continue
+    checking: Checking…
 shell:
   settings_and_more: Settings and more
+  search_hint: Search chats, people and channels
+  restart_to_update: Restart to update
+  restarting: Restarting...
 status_menu:
   guest_org: "%{name} (Guest)"
+  org_sign_in: There was a problem with this organization. Switch to learn more.
   view_account: View account
   sign_out: "Sign out"
+  switch_account: Switch account
   set_status_message: Set status message
   resume_notifications: Resume notifications
   chat_list: Chat list
@@ -771,6 +827,11 @@ sidebar:
     mentions_empty: "No mentions yet. When someone @mentions you, it shows up here."
     drafts_empty: No drafts. Messages you start and do not send show up here.
     saved_empty: No saved messages. Use Save message in the ... menu of a message.
+  favorites: Favorites
+  other_chats: Other chats
+  empty_folder: Empty. Drag chats here.
+  message_deleted: Message deleted
+  chat_message_deleted: This message was deleted
 shortcuts:
   title: Keyboard shortcuts
   group:
@@ -809,9 +870,105 @@ regional:
     pl: Poland
     se: Sweden
     us: United States
-
 languagetool:
   cut: Cut
   copy: Copy
   paste: Paste
   select_all: Select All
+text_viewer:
+  too_large: "This file is too large to preview (over %{size})."
+  download: Download
+  open_in_browser: Open in browser
+  cant_preview: This file can't be previewed.
+  failed: "Could not load the file: %{detail}"
+  preview: Preview
+  diagram_failed: Diagram could not be rendered
+  block_too_large: This block is too large to preview.
+  over_limit: Over the preview limit.
+  external_image_blocked: External image blocked. Please use an image from the same tenant.
+video_viewer:
+  open_externally: Open externally
+  full_screen: "Full screen (F11)"
+  close: "Close (Esc)"
+  play: "Play (Space)"
+  pause: "Pause (Space)"
+  replay: "Replay (Space)"
+  mute: "Mute (M)"
+  unmute: "Unmute (M)"
+  failed: "Could not play the video: %{detail}"
+group_picture:
+  change_picture: Change picture
+  wrong_type: Choose a PNG or JPEG picture.
+  too_large: Choose a picture smaller than 4 MB.
+  unreadable: "This picture can't be used. Choose another one."
+  in_flight: The group picture is still being changed. Try again in a moment.
+translation:
+  translate: Translate
+  never: "Never translate %{language}"
+  working: Translating...
+  failed: "Couldn't translate."
+  showing_original: Showing original
+  translated_from: "Translated from %{language}"
+  translated: Translated
+  see_translation: See translation
+  see_original: See original
+conversation:
+  tab:
+    posts: Posts
+    shared: Shared
+    chat: Chat
+    recap: Recap
+  details:
+    open_channel: Open channel details
+    close_channel: Close channel details
+    open_chat: Open chat details
+    close_chat: Close chat details
+    in_this_chat: In this chat
+    people: People
+    pinned: Pinned
+    see_all: See all
+    see_all_pinned: See all pinned posts
+    see_all_shared: See all shared files
+    see_all_people: See everyone in this chat
+    back: Back
+    pinned_post: Pinned post
+  header:
+    back_to_channel: Back to channel
+    conversation: Conversation
+    not_up_to_date: Not up to date
+    loading_message: Loading message ...
+    taking_longer: Taking longer than usual ...
+    loading_messages: Loading messages ...
+  pin:
+    fallback: Pinned message
+    unpin_for_everyone: Unpin for everyone
+    position: "%{position} of %{total}"
+  deleted_tombstone: This message has been deleted.
+  undo_delete: Undo
+  older_failed: Could not load older messages
+proposal:
+  send_and_allow: Send and allow for
+  free_writing: "%{agent} writes here without review until %{time}"
+  just_now: just now
+  minutes_ago: "%{count} min ago"
+  hours_ago: "%{count} h ago"
+  days_ago: "%{count} d ago"
+  proposes_post: "%{agent} proposes a post"
+  proposes_reply: "%{agent} proposes a reply"
+  outdated: "%{agent}'s reply is outdated - you answered at %{time}"
+  could_not_send: "Could not send - %{reason}"
+  mentions: "Mentions: %{names}"
+  edit: Edit
+  discard: Discard
+composer:
+  emoji_gifs_stickers: "Emoji, GIFs and Stickers"
+  placeholder: Type a message
+  message_to: "Message %{name}"
+  reply_in_thread: Reply in thread
+typing:
+  one_on_one: typing...
+  named: "%{name} is typing..."
+  many: "%{count} people are typing..."
+  tooltip_one: "%{name} is typing"
+  tooltip_two: "%{first} and %{second} are typing"
+  tooltip_many: Typing

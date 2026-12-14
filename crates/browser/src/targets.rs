@@ -29,33 +29,42 @@ pub(crate) fn has_mcas_app_tab(tabs: &[Tab]) -> bool {
 #[serde(rename_all = "lowercase")]
 pub enum App {
     Teams,
+    Personal,
 }
 
+/// Apps the managed browser launches for a work session.
 pub const APPS: [App; 1] = [App::Teams];
+/// Apps the managed browser launches for a personal Teams Free session.
+pub const PERSONAL_APPS: [App; 1] = [App::Personal];
+/// Every known Teams surface, including personal, for tab classification.
+const KNOWN_APPS: [App; 2] = [App::Teams, App::Personal];
 
 impl App {
     /// With `mcas` through the MCAS proxy, else on the app's own host.
     pub fn start_url(self, mcas: bool) -> &'static str {
         match self {
             App::Teams => session::App::Teams.start_url(mcas),
+            App::Personal => session::App::Personal.start_url(mcas),
         }
     }
 
     fn park_path(self) -> &'static str {
         match self {
-            App::Teams => "/robots.txt",
+            App::Teams | App::Personal => "/robots.txt",
         }
     }
 
     fn hosts(self) -> &'static [&'static str] {
         match self {
             App::Teams => &["teams.cloud.microsoft", "teams.microsoft.com"],
+            App::Personal => &["teams.live.com"],
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             App::Teams => "teams",
+            App::Personal => "teams-personal",
         }
     }
 }
@@ -99,6 +108,8 @@ pub struct Tab {
     pub host: Option<String>,
     pub login: bool,
     pub parked: bool,
+    /// An `http` or `https` page, not one of the browser's own (`chrome://...`, `about:blank`).
+    pub web: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,22 +181,38 @@ pub(crate) fn tab_from_url(id: String, url: &str) -> Tab {
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned));
     let secure = https_host(url);
-    let app = secure
-        .as_deref()
-        .map(unproxied_host)
-        .and_then(|host| APPS.into_iter().find(|app| app.hosts().contains(&host)));
+    let app = secure.as_deref().map(unproxied_host).and_then(|host| {
+        KNOWN_APPS
+            .into_iter()
+            .find(|app| app.hosts().contains(&host))
+    });
     let login = secure
         .as_deref()
         .is_some_and(|host| LOGIN_HOSTS.contains(&host));
     let parked =
         app.is_some_and(|app| Url::parse(url).is_ok_and(|parsed| parsed.path() == app.park_path()));
+    let web = Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
     Tab {
         id,
         app,
         host,
         login,
         parked,
+        web,
     }
+}
+
+/// The browser opened its own page instead of the start URLs: Brave Origin shows
+/// `chrome://brave-origin-startup/` and ignores the URLs on its command line. `about:blank`
+/// does not count, it can be a start tab that has not navigated yet.
+pub(crate) fn start_urls_ignored(tabs: &[Tab]) -> bool {
+    !tabs.is_empty() && tabs.iter().all(|tab| !tab.web && tab.host.is_some())
+}
+
+/// The browser shows something other than undecided tabs: a web page or one of its own pages.
+/// `about:blank` and an empty list are still undecided, the start tab may not have navigated yet.
+pub(crate) fn start_tabs_settled(tabs: &[Tab]) -> bool {
+    tabs.iter().any(|tab| tab.web || tab.host.is_some())
 }
 
 pub(crate) fn login_state(tabs: &[Tab]) -> LoginState {
@@ -210,7 +237,11 @@ pub(crate) fn attached_target_ids(result: &serde_json::Value) -> HashSet<String>
         .collect()
 }
 
-pub(crate) fn closable_tab_ids(tabs: &[Tab], attached: &HashSet<String>) -> Vec<String> {
+pub(crate) fn closable_tab_ids(
+    tabs: &[Tab],
+    apps: &[App],
+    attached: &HashSet<String>,
+) -> Vec<String> {
     let mut duplicates: Vec<String> = tabs
         .iter()
         .filter(|tab| !attached.contains(&tab.id))
@@ -221,7 +252,7 @@ pub(crate) fn closable_tab_ids(tabs: &[Tab], attached: &HashSet<String>) -> Vec<
         })
         .map(|tab| tab.id.clone())
         .collect();
-    for app in APPS {
+    for &app in apps {
         let mut candidates: Vec<&Tab> = tabs.iter().filter(|tab| tab.app == Some(app)).collect();
         candidates.sort_by_key(|tab| (!attached.contains(&tab.id), tab.parked));
         let Some((keep, rest)) = candidates.split_first() else {
@@ -306,6 +337,16 @@ mod tests {
     }
 
     #[test]
+    fn teams_live_host_is_personal() {
+        let tab = tab_from_url("P".into(), "https://teams.live.com/v2/");
+        assert_eq!(tab.app, Some(App::Personal));
+        assert!(!tab.parked);
+        let parked = tab_from_url("Q".into(), "https://teams.live.com/robots.txt");
+        assert_eq!(parked.app, Some(App::Personal));
+        assert!(parked.parked);
+    }
+
+    #[test]
     fn legacy_teams_host_is_teams() {
         let tabs =
             parse_tabs(br#"[{"id":"T","type":"page","url":"https://teams.microsoft.com/v2/"}]"#)
@@ -335,6 +376,36 @@ mod tests {
         assert!(has_mcas_app_tab(&tabs[..1]));
         assert!(!has_mcas_app_tab(&tabs[3..]));
         assert!(!has_mcas_app_tab(&parse_tabs(LIST.as_bytes()).unwrap()));
+    }
+
+    #[test]
+    fn only_a_browser_page_means_the_start_urls_were_ignored() {
+        assert!(start_urls_ignored(&[page(
+            "s",
+            "chrome://brave-origin-startup/"
+        )]));
+        assert!(start_urls_ignored(&[page("n", "chrome://newtab/")]));
+        assert!(start_tabs_settled(&[page("n", "chrome://newtab/")]));
+        assert!(start_tabs_settled(&[page(
+            "t",
+            "https://teams.microsoft.com/v2/"
+        )]));
+        assert!(!start_tabs_settled(&[]));
+        assert!(!start_tabs_settled(&[page("b", "about:blank")]));
+        for tabs in [
+            vec![],
+            vec![page("b", "about:blank")],
+            vec![
+                page("s", "chrome://brave-origin-startup/"),
+                page("t", "https://teams.microsoft.com/v2/"),
+            ],
+            vec![page(
+                "l",
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            )],
+        ] {
+            assert!(!start_urls_ignored(&tabs), "{tabs:?}");
+        }
     }
 
     fn page(id: &str, url: &str) -> Tab {
@@ -374,9 +445,9 @@ mod tests {
             page("l", "https://login.microsoftonline.com/"),
         ];
         let attached: HashSet<String> = ["b".to_owned()].into();
-        assert_eq!(closable_tab_ids(&tabs, &attached), ["o", "a", "c"]);
+        assert_eq!(closable_tab_ids(&tabs, &APPS, &attached), ["o", "a", "c"]);
         let both: HashSet<String> = ["a".to_owned(), "b".to_owned(), "o".to_owned()].into();
-        assert_eq!(closable_tab_ids(&tabs, &both), ["c"]);
+        assert_eq!(closable_tab_ids(&tabs, &APPS, &both), ["c"]);
     }
 
     #[test]
@@ -386,7 +457,7 @@ mod tests {
             page("a", "https://teams.cloud.microsoft/v2/"),
             page("b", "https://teams.cloud.microsoft/v2/"),
         ];
-        assert_eq!(closable_tab_ids(&tabs, &HashSet::new()), ["b", "p"]);
+        assert_eq!(closable_tab_ids(&tabs, &APPS, &HashSet::new()), ["b", "p"]);
     }
 
     #[test]

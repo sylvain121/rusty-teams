@@ -175,6 +175,9 @@ fn overlay_options(role: Role, rect: ScreenRect, scale: f32) -> WindowOptions {
         focus: false,
         show: true,
         kind: WindowKind::PopUp,
+        // Linux: asked for server decorations (GPUI's default), KWin puts a title bar on the
+        // popup. The window grows by the client frame instead (`Root::content_sized`).
+        window_decorations: Some(WindowDecorations::Client),
         is_movable: matches!(role, Role::Mini | Role::Gallery),
         is_resizable: false,
         is_minimizable: false,
@@ -835,7 +838,11 @@ impl CallWindows {
                         .into(),
                     Role::Border(_) => cx.new(|_| ShareBorderView).into(),
                 };
-                cx.new(|cx| base::Root::new(view, window, cx).bg(transparent_black()))
+                cx.new(|cx| {
+                    base::Root::new(view, window, cx)
+                        .content_sized()
+                        .bg(transparent_black())
+                })
             });
             let placed = opened.ok().map(|handle| {
                 let handle = AnyWindowHandle::from(handle);

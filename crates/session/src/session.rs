@@ -38,6 +38,8 @@ pub struct SessionConfig {
     pub default_retry_wait: Duration,
     pub unauthorized_reload_wait: Duration,
     pub native_http: bool,
+    /// Which Teams surfaces this session attaches to.
+    pub apps: &'static [App],
 }
 
 impl Default for SessionConfig {
@@ -53,15 +55,26 @@ impl Default for SessionConfig {
             default_retry_wait: Duration::from_secs(2),
             unauthorized_reload_wait: Duration::from_secs(5),
             native_http: false,
+            apps: &App::ALL,
         }
     }
 }
 
 impl SessionConfig {
-    /// The app's settings: requests go out from Rust unless TEAMS_PAGE_FETCH is set.
+    /// Work path: requests go out from Rust unless TEAMS_PAGE_FETCH is set.
     pub fn for_app() -> Self {
         SessionConfig {
             native_http: std::env::var_os("TEAMS_PAGE_FETCH").is_none(),
+            apps: &App::ALL,
+            ..SessionConfig::default()
+        }
+    }
+
+    /// Personal Teams Free: page-fetch only, `teams.live.com` tab (ADR 0031).
+    pub fn for_personal() -> Self {
+        SessionConfig {
+            native_http: false,
+            apps: &App::PERSONAL,
             ..SessionConfig::default()
         }
     }
@@ -103,21 +116,43 @@ impl Session {
         config: SessionConfig,
     ) -> Result<Self> {
         transport.check().await?;
+        let tabs = Arc::new(
+            config
+                .apps
+                .iter()
+                .copied()
+                .map(|app| (app, Mutex::new(None)))
+                .collect(),
+        );
         Ok(Session {
             native: native_http(&config),
             tenant: None,
             transport,
             config,
-            tabs: Arc::new(
-                App::ALL
-                    .into_iter()
-                    .map(|app| (app, Mutex::new(None)))
-                    .collect(),
-            ),
+            // The personal path runs a narrower app set, so the queue follows the config.
+            tabs,
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
         })
+    }
+
+    fn page_connections() -> Arc<HashMap<App, Mutex<Option<TabControl>>>> {
+        Arc::new(
+            App::ALL
+                .into_iter()
+                .map(|app| (app, Mutex::new(None)))
+                .collect(),
+        )
+    }
+
+    /// Opens independent command connections to the same signed-in pages, on first use.
+    /// Clones of the returned session share its queue and still serialize with each other.
+    pub fn with_independent_page_queue(&self) -> Session {
+        Session {
+            tabs: Self::page_connections(),
+            ..self.clone()
+        }
     }
 
     /// The same browser session with tokens for `tenant_id`, e.g. a tenant the account is a guest in.
@@ -331,10 +366,19 @@ impl Session {
         if let Some(results) = self.run_in_any_tab(requests, scope, &mut search).await? {
             return Ok((results, Path::Page));
         }
-        if search.ungranted.len() == App::ALL.len() {
+        if search.ungranted.len() == self.config.apps.len() {
             return Err(Error::LoginRequired(format!(
                 "the Teams web app is not granted {scope}"
             )));
+        }
+        // A consumer account refusal is permanent. Reloading the tab would spin the sign-in page.
+        if let Some(reason) = &search.refresh_error
+            && crate::is_consumer_token_refused(reason)
+        {
+            return Err(Error::NoFreshToken {
+                scope: scope.to_string(),
+                detail: format!(" (token refresh failed in {reason})"),
+            });
         }
         // A guest tenant's refusal does not heal by waiting, and a reload would reload the home org's tabs.
         let refused_guest = self.tenant().is_some()
@@ -424,7 +468,7 @@ impl Session {
         let payload = self.payload(requests, scope);
         let expression = format!("({})({payload})", FETCH_SCRIPT.as_str());
         let has_write = requests.iter().any(|request| request.method != Method::Get);
-        for app in App::ALL {
+        for app in self.config.apps.iter().copied() {
             let outcome = match self.evaluate_in(app, &expression).await {
                 Ok(Some(value)) => value,
                 Ok(None) => continue,
@@ -498,11 +542,12 @@ impl Session {
 
     /// Whether [`Session::persist_msal_key`] can run on this transport.
     pub fn can_persist_msal_key(&self) -> bool {
-        self.transport.supports_cdp()
+        self.transport.supports_cookie_storage()
     }
 
     /// Gives MSAL's session-cookie cache key an expiry so the next start can still read the token
-    /// cache. Works over CDP for WebView2 and for a managed Chrome session.
+    /// cache. Works over CDP for WebView2 and a managed Chrome session, and over BiDi for Firefox
+    /// through the `storage` module.
     pub async fn persist_msal_key(&self) -> Result<bool> {
         if !self.can_persist_msal_key() {
             return Ok(false);
@@ -529,6 +574,16 @@ impl Session {
     }
 
     pub(crate) async fn evaluate_in(&self, app: App, expression: &str) -> Result<Option<Value>> {
+        self.evaluate_in_allowing(app, expression, Duration::ZERO)
+            .await
+    }
+
+    pub(crate) async fn evaluate_in_allowing(
+        &self,
+        app: App,
+        expression: &str,
+        extra: Duration,
+    ) -> Result<Option<Value>> {
         let mut slot = self.tabs[&app].lock().await;
         if slot.is_none() {
             let Some((control, _)) = self.transport.open(app, false).await? else {
@@ -538,7 +593,7 @@ impl Session {
         }
         let control = slot.as_ref().expect("connection set above");
         let outcome = control
-            .evaluate_within(expression, self.config.evaluate_timeout)
+            .evaluate_within(expression, self.config.evaluate_timeout + extra)
             .await;
         if outcome.is_err() {
             *slot = None;
@@ -551,13 +606,13 @@ impl Session {
     }
 
     async fn drop_all(&self) {
-        for app in App::ALL {
+        for app in self.config.apps.iter().copied() {
             self.drop_connection(app).await;
         }
     }
 
     async fn reload_all(&self) {
-        for app in App::ALL {
+        for app in self.config.apps.iter().copied() {
             let _ = self.transport.wake(app).await;
         }
     }

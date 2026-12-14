@@ -139,6 +139,7 @@ async fn the_notes_chat_takes_every_write_without_a_graph_chat_lookup() {
         }],
         files: Vec::new(),
         importance: None,
+        links_json: None,
     };
 
     let sent = engine
@@ -682,6 +683,44 @@ async fn people_candidates_list_members_first_then_the_directory_without_duplica
         1
     );
     assert!(engine.mention_candidates("unknown", "a", 5).await.is_err());
+}
+#[tokio::test]
+async fn directory_accounts_without_an_email_address_are_not_offered() {
+    let fake = Arc::new(Fake::default());
+    let admin = |mail: serde_json::Value| -> User {
+        serde_json::from_value(json!({
+            "id": format!("user-admin-{mail}"),
+            "displayName": "Adam Directory (Admin)",
+            "mail": mail,
+            "userPrincipalName": "adm-adam@example.test",
+        }))
+        .unwrap()
+    };
+    *fake.directory_users.lock().unwrap() = vec![
+        admin(serde_json::Value::Null),
+        admin(json!(" ")),
+        directory_user("user-adam", "Adam Directory"),
+    ];
+    let engine = chat_engine(&fake, small_pages()).await;
+    let found = engine.mention_candidates(CHAT, "adam", 10).await.unwrap();
+    let names: Vec<&str> = found
+        .iter()
+        .map(|candidate| candidate.display_name())
+        .collect();
+    assert_eq!(names, ["Adam Directory"]);
+
+    // The chat member holds no address locally and stays; a typed address keeps its hit.
+    let member = engine.mention_candidates(CHAT, "ada ex", 10).await.unwrap();
+    assert_eq!(member[0].display_name(), "Ada Example");
+    let by_address = engine
+        .mention_candidates(CHAT, "adm-adam@example.test", 10)
+        .await
+        .unwrap();
+    assert!(
+        by_address
+            .iter()
+            .any(|candidate| candidate.display_name() == "Adam Directory (Admin)")
+    );
 }
 #[tokio::test]
 async fn channel_candidates_offer_recent_senders_the_channel_and_its_team() {
@@ -1547,4 +1586,43 @@ async fn a_quoted_channel_reply_is_written_through_chatsvc_in_the_teams_quote_sh
     assert_eq!(sent.message_id, "1727203440000");
     assert_eq!(sent.reply_to_id.as_deref(), Some("m0030"));
     assert!(sent.body_html.starts_with(&quote));
+}
+
+#[tokio::test]
+async fn a_sent_message_is_cached_with_its_link_preview_at_once() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(2));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    let links_json = teams_core::LinkPreview {
+        url: "https://example.com".to_owned(),
+        title: Some("Example".to_owned()),
+        description: Some("An example page".to_owned()),
+        image_url: None,
+        image_width: None,
+        image_height: None,
+    }
+    .links_json();
+    let extras = MessageExtras {
+        links_json: Some(links_json.clone()),
+        ..MessageExtras::default()
+    };
+    let sent = engine
+        .send_message_with_extras(
+            CHAT,
+            "<p><a href=\"https://example.com\">https://example.com</a></p>",
+            None,
+            &[],
+            &extras,
+        )
+        .await
+        .unwrap();
+    let cached = engine
+        .store()
+        .messages_by_id(CHAT, std::slice::from_ref(&sent.message_id))
+        .unwrap()
+        .remove(&sent.message_id)
+        .unwrap();
+    assert_eq!(cached.links_json, links_json);
+    assert!(teams_core::link_preview(&cached).is_some());
 }

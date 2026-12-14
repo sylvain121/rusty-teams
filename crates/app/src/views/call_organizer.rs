@@ -30,7 +30,8 @@ const LOBBY_LIST_WIDTH: f32 = 340.;
 const LOBBY_NAME_LIMIT: usize = 28;
 const CAPTION_WIDTH: f32 = 720.;
 const CAPTION_BOTTOM: f32 = 16.;
-const CAPTION_TOP: f32 = 72.;
+/// From the top of the stage island; the call toolbar sits above it.
+const CAPTION_TOP: f32 = 12.;
 const CAPTION_FADE_SECONDS: f32 = 1.;
 const CAPTION_BACKGROUND: f32 = 0.72;
 const FOCUS_RADIUS: f32 = 12.;
@@ -623,7 +624,7 @@ fn camera_menu(
     let camera_app = app.clone();
     let cameras = super::call_view::device_items(
         calling::camera_entries(&model.cameras),
-        &model.camera,
+        &model.camera_in_use(),
         move |choice, cx| {
             camera_app.update(cx, |state, cx| state.select_call_camera(choice, cx));
         },

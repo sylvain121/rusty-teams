@@ -9,6 +9,7 @@ use gpui_kit::*;
 use super::widgets::icon;
 use crate::app_state::Mode;
 use crate::appearance::AppIcon;
+use crate::i18n::tr;
 use crate::theme;
 use crate::updater::UpdateStatus;
 
@@ -19,12 +20,14 @@ const SEARCH_MIN_VISIBLE_WIDTH: f32 = 36.;
 const SEARCH_HEIGHT: f32 = 28.;
 const SEARCH_GAP: f32 = 8.;
 const SHORTCUT_MIN_WIDTH: f32 = 200.;
-const SEARCH_HINT: &str = "Search chats, people and channels";
 const SHORTCUT_HINT: &str = "Ctrl K";
 const APP_ICON_SIZE: f32 = 18.;
 /// Frame of one macOS traffic light button (14 x 14 since macOS 26).
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
 const TRAFFIC_LIGHT_LEFT: f32 = 9.;
+/// Left inset that clears the macOS traffic lights in a window opened with [`window_options`].
+/// The same 80 px the title bar keeps free on macOS (`TITLE_BAR_LEFT_PADDING` in gpui-component).
+pub const TRAFFIC_LIGHTS_INSET: f32 = 80.;
 
 /// Base options for a window that renders a [`TitleBar`] of [`TITLE_BAR_HEIGHT`], with the macOS traffic lights centered in it.
 pub fn window_options() -> WindowOptions {
@@ -34,6 +37,12 @@ pub fn window_options() -> WindowOptions {
             px(TRAFFIC_LIGHT_LEFT),
             px((TITLE_BAR_HEIGHT - TRAFFIC_LIGHT_SIZE) / 2.),
         ));
+    }
+    // GPUI asks for server decorations by default. GNOME has none and falls back to the
+    // client side, but KWin grants them and stacks its own title bar above ours.
+    #[cfg(target_os = "linux")]
+    {
+        options.window_decorations = Some(WindowDecorations::Client);
     }
     options
 }
@@ -54,12 +63,12 @@ fn mode_pill(label: &'static str) -> Div {
     title_pill(label, theme::amber()).debug_selector(|| "shell/title-bar/mode-pill".into())
 }
 
-fn account_pill(account: &'static str) -> Div {
+fn account_pill(account: SharedString) -> Div {
     title_pill(account, theme::accent_text())
         .debug_selector(|| "shell/title-bar/account-pill".into())
 }
 
-fn title_pill(label: &'static str, color: Hsla) -> Div {
+fn title_pill(label: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .flex_none()
         .px(px(8.))
@@ -71,7 +80,7 @@ fn title_pill(label: &'static str, color: Hsla) -> Div {
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(label)
+        .child(label.into())
 }
 
 pub fn mode_label(mode: Mode) -> Option<&'static str> {
@@ -115,9 +124,9 @@ pub fn update_button(
             })
             .when(installing, |button| button.opacity(0.7))
             .child(if installing {
-                "Restarting..."
+                tr("shell.restarting")
             } else {
-                "Restart to update"
+                tr("shell.restart_to_update")
             })
             .into_any_element(),
     )
@@ -152,7 +161,7 @@ struct Reserved {
 #[derive(IntoElement)]
 struct TitleBarRow {
     app_icon: AppIcon,
-    account: Option<&'static str>,
+    account: Option<SharedString>,
     mode_label: Option<&'static str>,
     controls: Vec<AnyElement>,
     on_search: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
@@ -164,7 +173,7 @@ struct TitleBarRow {
 /// which is a native caption control) goes through `on_window_should_close`.
 pub fn render_title_bar(
     app_icon: AppIcon,
-    account: Option<&'static str>,
+    account: Option<SharedString>,
     mode_label: Option<&'static str>,
     controls: impl IntoIterator<Item = AnyElement>,
     on_search: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -212,7 +221,13 @@ fn search_box(
                 .flex_none()
                 .child(icon(IconName::Search, 14., theme::text_muted())),
         )
-        .child(div().flex_1().min_w_0().truncate().child(SEARCH_HINT))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(tr("shell.search_hint")),
+        )
         .when(span.width >= SHORTCUT_MIN_WIDTH, |search| {
             search.child(
                 div()
@@ -355,7 +370,7 @@ mod tests {
                 )
                 .child(render_title_bar(
                     AppIcon::ALL[0],
-                    Some("work"),
+                    Some("work".into()),
                     Some("Demo"),
                     [
                         update_button(&UpdateStatus::Ready, move |_, _, _| {
