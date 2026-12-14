@@ -492,10 +492,13 @@ impl Composer {
             ),
             None => {
                 let state_of = |button| ButtonState::enabled(self.format_state(button, &range));
-                let mut overlay = |button| match button {
-                    FormatButton::FontSize => {
-                        self.render_format_popup(FormatPopup::FontSize, None, cx)
-                    }
+                let font_size_popup = Rc::new(RefCell::new(self.render_format_popup(
+                    FormatPopup::FontSize,
+                    None,
+                    cx,
+                )));
+                let mut overlay = move |button| match button {
+                    FormatButton::FontSize => font_size_popup.borrow_mut().take(),
                     _ => None,
                 };
                 format_toolbar::render(

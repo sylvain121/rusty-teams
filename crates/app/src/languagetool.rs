@@ -25,7 +25,7 @@ const CHECK_URL: &str = "https://api.languagetoolplus.com/v2/check";
 /// The free API accepts at most 20,000 characters per request.
 const MAX_CHARS: usize = 20_000;
 const MIN_WORDS: usize = 2;
-const DEBOUNCE: Duration = Duration::from_millis(700);
+const DEBOUNCE: Duration = Duration::from_secs(3);
 /// The free API allows 20 requests per minute.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(3_100);
 const SETTINGS_KEY: &str = "languagetool.enabled";
@@ -36,6 +36,7 @@ const MENU_LIMIT: usize = 6;
 pub struct ApplySuggestion {
     pub field: u64,
     pub index: u32,
+    pub replacement: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -359,11 +360,16 @@ impl LanguageTool {
         let Some(suggestion) = entry
             .suggestions
             .get(action.index as usize)
-            .filter(|suggestion| !suggestion.replacements.is_empty())
+            .filter(|suggestion| {
+                suggestion
+                    .replacements
+                    .get(action.replacement as usize)
+                    .is_some()
+            })
         else {
             return;
         };
-        let replacement = suggestion.replacements[0].to_string();
+        let replacement = suggestion.replacements[action.replacement as usize].to_string();
         let range = suggestion.range.clone();
         let target = match &entry.field {
             Field::Input { state, .. } => state.upgrade().map(PendingEdit::Input),
@@ -411,46 +417,60 @@ fn build_menu(field: u64, menu: NativeMenu, _window: &mut Window, cx: &mut App) 
     let Some(service) = service(cx) else {
         return menu;
     };
-    service.update(cx, |this, _cx| {
+    service.update(cx, |this, cx| {
         let Some(entry) = this.fields.get_mut(&field) else {
             return menu;
         };
+        let cursor = match &entry.field {
+            Field::Input { state, .. } => state.upgrade().map(|state| state.read(cx).cursor()),
+            Field::Textarea { state, .. } => state.upgrade().map(|state| state.read(cx).cursor()),
+        };
         let mut menu = menu;
-        let relevant: Vec<(usize, Suggestion)> = entry
-            .suggestions
-            .iter()
-            .enumerate()
-            .filter(|(_, suggestion)| !suggestion.replacements.is_empty())
-            .take(MENU_LIMIT)
-            .map(|(index, suggestion)| (index, suggestion.clone()))
-            .collect();
-        if relevant.is_empty() {
+        let choices = correction_choices(field, &entry.suggestions, cursor, Some(MENU_LIMIT));
+        if choices.is_empty() {
             return menu;
         }
         menu = menu.separator();
-        for (index, suggestion) in relevant {
-            let replacement = suggestion
-                .replacements
-                .iter()
-                .take(3)
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            let label = if suggestion.message.is_empty() {
-                replacement
-            } else {
-                format!("{}: {}", suggestion.message, replacement)
-            };
-            menu = menu.menu(
-                label,
-                Box::new(ApplySuggestion {
-                    field,
-                    index: index as u32,
-                }),
-            );
+        for (label, action) in choices {
+            menu = menu.menu(label, Box::new(action));
         }
         menu
     })
+}
+
+fn correction_choices(
+    field: u64,
+    suggestions: &[Suggestion],
+    cursor: Option<usize>,
+    limit: Option<usize>,
+) -> Vec<(String, ApplySuggestion)> {
+    let mut choices = Vec::new();
+    for (index, suggestion) in suggestions.iter().enumerate() {
+        if cursor.is_some_and(|offset| {
+            !suggestion.range.contains(&offset) && suggestion.range.end != offset
+        }) {
+            continue;
+        }
+        for (replacement_index, replacement) in suggestion.replacements.iter().enumerate() {
+            if limit.is_some_and(|limit| choices.len() >= limit) {
+                return choices;
+            }
+            let label = if suggestion.message.is_empty() {
+                replacement.to_string()
+            } else {
+                format!("{}: {}", suggestion.message, replacement)
+            };
+            choices.push((
+                label,
+                ApplySuggestion {
+                    field,
+                    index: index as u32,
+                    replacement: replacement_index as u32,
+                },
+            ));
+        }
+    }
+    choices
 }
 
 async fn check(
@@ -567,18 +587,57 @@ mod tests {
                 this.fields.get_mut(&field).unwrap().suggestions = vec![Suggestion {
                     range: 10..15,
                     message: "Spelling mistake".into(),
-                    replacements: vec!["test".into()],
+                    replacements: vec!["test".into(), "testing".into()],
                 }];
             });
         });
 
         // The action arrives on the global listener, which defers the edit
         // until the window is back in the app's window map.
-        window_cx.dispatch_action(ApplySuggestion { field, index: 0 });
+        window_cx.dispatch_action(ApplySuggestion {
+            field,
+            index: 0,
+            replacement: 1,
+        });
         window_cx.run_until_parked();
 
         let value = window_cx.update(|_, cx| harness.read(cx).input.read(cx).value().to_string());
-        assert_eq!(value, "This is a test with a mistke.");
+        assert_eq!(value, "This is a testing with a mistke.");
+    }
+
+    #[test]
+    fn proofing_waits_three_seconds_after_the_last_edit() {
+        assert_eq!(DEBOUNCE, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn right_click_popup_only_shows_the_clicked_match_and_separates_replacements() {
+        let suggestions = vec![
+            Suggestion {
+                range: 4..8,
+                message: "Spelling".into(),
+                replacements: vec!["word".into(), "world".into()],
+            },
+            Suggestion {
+                range: 12..17,
+                message: "Grammar".into(),
+                replacements: vec!["phrase".into()],
+            },
+        ];
+
+        let choices = correction_choices(7, &suggestions, Some(6), Some(MENU_LIMIT));
+
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].0, "Spelling: word");
+        assert_eq!(choices[1].0, "Spelling: world");
+        assert_eq!(choices[0].1.index, 0);
+        assert_eq!(choices[1].1.index, 0);
+        assert_eq!(choices[0].1.replacement, 0);
+        assert_eq!(choices[1].1.replacement, 1);
+
+        let other_choices = correction_choices(7, &suggestions, Some(14), None);
+        assert_eq!(other_choices.len(), 1);
+        assert_eq!(other_choices[0].0, "Grammar: phrase");
     }
 
     #[test]

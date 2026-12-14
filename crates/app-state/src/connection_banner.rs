@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -82,6 +83,7 @@ pub fn banner_text(kind: BannerKind, last_sync: Option<DateTime<Utc>>) -> Banner
             ..text("auth.banner.reconnecting")
         },
         BannerKind::Offline => BannerText {
+            action: Some(app_base::ui_locale::tr("common.retry")),
             detail: last_sync.map(|time| {
                 app_base::ui_locale::tr("auth.banner.last_synced").replace(
                     "%{time}",
@@ -223,10 +225,20 @@ impl AppState {
         Some(banner)
     }
 
-    pub fn retry_live(&mut self) {
-        if let Some(retry) = &self.live_retry {
-            retry.notify_one();
-        }
+    pub fn retry_connection(&mut self) {
+        notify_reconnect(self.connect_retry.as_ref(), self.live_retry.as_ref());
+    }
+}
+
+fn notify_reconnect(
+    connect: Option<&Arc<tokio::sync::Notify>>,
+    live: Option<&Arc<tokio::sync::Notify>>,
+) {
+    if let Some(retry) = connect {
+        retry.notify_one();
+    }
+    if let Some(retry) = live {
+        retry.notify_one();
     }
 }
 
@@ -238,7 +250,7 @@ mod tests {
 
     use super::{
         BannerKind, BannerTiming, CONNECTING_SHOW_AFTER, MIN_VISIBLE, SHOW_AFTER, back_to_home,
-        banner_kind, banner_text, leave_label,
+        banner_kind, banner_text, leave_label, notify_reconnect,
     };
 
     use crate::backend::{ConnectionState, LiveState};
@@ -397,6 +409,16 @@ mod tests {
         );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert!(banner_text(BannerKind::SignIn, None).action.is_none());
-        assert!(banner_text(BannerKind::Offline, None).action.is_none());
+        assert!(banner_text(BannerKind::Offline, None).action.is_some());
+    }
+
+    #[tokio::test]
+    async fn manual_retry_notifies_both_connection_loops() {
+        let connect = std::sync::Arc::new(tokio::sync::Notify::new());
+        let live = std::sync::Arc::new(tokio::sync::Notify::new());
+        notify_reconnect(Some(&connect), Some(&live));
+
+        connect.notified().await;
+        live.notified().await;
     }
 }

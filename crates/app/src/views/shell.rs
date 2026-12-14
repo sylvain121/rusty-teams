@@ -1471,6 +1471,7 @@ impl Render for AppShell {
                                 ) || matches!(
                                     state.browser_sign_in,
                                     crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
+                                        | crate::browser_sign_in::BrowserSignInState::Failed(_)
                                 );
                                 if signing_in {
                                     if let Some(browser) = &state.browser {
@@ -1479,7 +1480,7 @@ impl Render for AppShell {
                                     return;
                                 }
                             }
-                            state.retry_live();
+                            state.retry_connection();
                         })
                     }),
                     cx.listener(|this, _, _, cx| {

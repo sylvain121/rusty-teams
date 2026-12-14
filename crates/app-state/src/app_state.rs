@@ -199,6 +199,7 @@ pub struct AppState {
     pub bot_apps_pending: HashSet<String>,
     pub notice: Option<Notice>,
     pub connection_banner: crate::connection_banner::BannerTiming,
+    pub connect_retry: Option<Arc<tokio::sync::Notify>>,
     pub live_retry: Option<Arc<tokio::sync::Notify>>,
     pub notice_count: u64,
     pub followed_presence: Vec<crate::presence_follow::FollowedPerson>,
@@ -413,6 +414,7 @@ impl AppState {
             bot_apps_pending: HashSet::new(),
             notice: None,
             connection_banner: Default::default(),
+            connect_retry: None,
             live_retry: None,
             notice_count: 0,
             followed_presence: Vec::new(),
@@ -1715,6 +1717,7 @@ impl AppState {
                 cx.emit(AppEvent::Status);
                 cx.notify();
             }
+            BackendEvent::ConnectRetry(retry) => self.connect_retry = Some(retry),
             BackendEvent::LiveRetry(retry) => self.live_retry = Some(retry),
             BackendEvent::Calls(launcher) => {
                 launcher.set_default_camera(self.call_camera.clone());

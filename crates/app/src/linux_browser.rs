@@ -186,7 +186,12 @@ impl BrowserHost {
         self.publish_sign_in(BrowserSignInState::Opening);
         let host = self.clone();
         app_base::runtime::handle().spawn(async move {
-            match browser.login_window().await {
+            let result = if force {
+                browser.login_window_after_clearing_teams_data().await
+            } else {
+                browser.login_window().await
+            };
+            match result {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
                     host.publish_sign_in(BrowserSignInState::AwaitingSignIn);

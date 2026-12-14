@@ -24,6 +24,11 @@ pub type Engine = SyncEngine<Graph>;
 
 const FORWARD_HEAL_PAUSE: Duration = Duration::from_secs(2);
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
+const CONNECT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    CONNECT_RETRY,
+];
 /// Personal accounts stay on the stop message. A later work sign-in in the same browser is picked up without a restart, and without the 8s sign-in loop.
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -32,7 +37,11 @@ const PINS_INTERVAL: Duration = Duration::from_secs(90);
 const CALENDAR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CALENDAR_MIN_GAP: Duration = Duration::from_secs(30);
 const ORG_LIST_ATTEMPTS: usize = 5;
-const REALTIME_RETRY: Duration = Duration::from_secs(15);
+const REALTIME_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
@@ -81,6 +90,7 @@ pub enum BackendEvent {
     Typing(TypingEvent),
     Favorites(Vec<String>),
     Synced(DateTime<Utc>),
+    ConnectRetry(Arc<Notify>),
     LiveRetry(Arc<Notify>),
     Orgs(Vec<app_base::orgs::Org>),
     /// Microsoft refused the open guest org's tokens while the home org still signs in.
@@ -121,6 +131,7 @@ impl BackendEvent {
             BackendEvent::Typing(_) => "Typing".into(),
             BackendEvent::Favorites(_) => "Favorites".into(),
             BackendEvent::Synced(_) => "Synced".into(),
+            BackendEvent::ConnectRetry(_) => "ConnectRetry".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
             BackendEvent::GuestOrgRefused(_) => "GuestOrgRefused".into(),
@@ -220,10 +231,10 @@ fn consumer_refusal(os_sso_refused: bool) -> ConsumerRefusal {
 }
 
 /// How long to wait before the next connect or refresh after `state`.
-fn retry_after(state: &ConnectionState) -> Duration {
+fn retry_after(state: &ConnectionState, failures: usize) -> Duration {
     match state {
         ConnectionState::UnsupportedAccount => UNSUPPORTED_RETRY,
-        _ => CONNECT_RETRY,
+        _ => CONNECT_RETRY_DELAYS[failures.min(CONNECT_RETRY_DELAYS.len() - 1)],
     }
 }
 
@@ -238,6 +249,10 @@ fn connection_after_sync(live_refused: bool) -> ConnectionState {
     } else {
         ConnectionState::Online
     }
+}
+
+fn live_retry_after(failures: usize) -> Duration {
+    REALTIME_RETRY_DELAYS[failures.min(REALTIME_RETRY_DELAYS.len() - 1)]
 }
 
 fn refresh_refused(error: &teams_core::Error) -> bool {
@@ -333,6 +348,8 @@ async fn supervise(
     presence: presence_link::Unregister,
     events: EventSender,
 ) {
+    let connect_retry = Arc::new(Notify::new());
+    let _ = events.send(BackendEvent::ConnectRetry(connect_retry.clone()));
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
     if matches!(context, TeamsContext::Personal) {
         crate::personal_sync::supervise_personal(store, transport, events).await;
@@ -342,19 +359,26 @@ async fn supervise(
         account: account.clone(),
         handled: Arc::default(),
     };
+    let mut failures = 0usize;
     let home = loop {
         match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
             Ok(session) => break session,
             Err(error) => {
                 let state = classify_session_error(&error);
                 let switch = matches!(state, ConnectionState::UnsupportedAccount);
-                let wait = retry_after(&state);
+                let wait = retry_after(&state, failures);
+                failures = failures.saturating_add(1);
                 let _ = events.send(BackendEvent::Connection(state));
                 if switch {
                     refuse_consumer_token(&refusal, &events).await;
                 }
                 // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
-                tokio::time::sleep(wait).await;
+                // Manual retry interrupts the backoff. UnsupportedAccount still waits a minute
+                // automatically, so a personal account does not cause a sign-in request loop.
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = connect_retry.notified() => failures = 0,
+                }
             }
         }
     };
@@ -418,7 +442,16 @@ async fn supervise(
     tokio::spawn(calendar_loop(account, home, store.clone(), events.clone()));
     tokio::spawn(pins_loop(session, events.clone()));
     tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(engine, refusal, events, nudges, open_guest, live_refused).await;
+    refresh_loop(
+        engine,
+        refusal,
+        events,
+        nudges,
+        open_guest,
+        live_refused,
+        connect_retry,
+    )
+    .await;
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
@@ -526,10 +559,12 @@ async fn refresh_loop(
     mut nudges: mpsc::UnboundedReceiver<()>,
     open_guest: Option<(String, Session)>,
     live_refused: Arc<AtomicBool>,
+    connect_retry: Arc<Notify>,
 ) {
     let mut interval = tokio::time::interval(REFRESH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut forwards_healing = false;
+    let mut failures = 0usize;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -540,9 +575,11 @@ async fn refresh_loop(
                 tokio::time::sleep(REFRESH_SETTLE).await;
                 while nudges.try_recv().is_ok() {}
             }
+            _ = connect_retry.notified() => {}
         }
         match engine.refresh_sidebar().await {
             Ok(_) => {
+                failures = 0;
                 if !std::mem::replace(&mut forwards_healing, true) {
                     let engine = engine.clone();
                     tokio::spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
@@ -569,17 +606,24 @@ async fn refresh_loop(
                 {
                     crate::diagnostics::record(format!("orgs: guest org refused: {error}"));
                     let _ = events.send(BackendEvent::GuestOrgRefused(tenant.clone()));
-                    tokio::time::sleep(CONNECT_RETRY).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(CONNECT_RETRY) => {}
+                        _ = connect_retry.notified() => {}
+                    }
                     continue;
                 }
                 let state = classify_core_error(&error);
                 let switch = matches!(state, ConnectionState::UnsupportedAccount);
-                let wait = retry_after(&state);
+                let wait = retry_after(&state, failures);
+                failures = failures.saturating_add(1);
                 let _ = events.send(BackendEvent::Connection(state));
                 if switch {
                     refuse_consumer_token(&refusal, &events).await;
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = connect_retry.notified() => failures = 0,
+                }
             }
         }
     }
@@ -597,6 +641,7 @@ async fn realtime_loop(
     live_retry: Arc<Notify>,
     live_refused: Arc<AtomicBool>,
 ) {
+    let mut failures = 0usize;
     loop {
         let _ = events.send(BackendEvent::Live(LiveState::Connecting));
         let config = RealtimeConfig {
@@ -653,6 +698,9 @@ async fn realtime_loop(
                             let _ = events.send(BackendEvent::Typing(typing));
                         }
                         RealtimeEvent::Status(status) => {
+                            if status.kind == StatusKind::Connected {
+                                failures = 0;
+                            }
                             if status.kind != StatusKind::Connected {
                                 crate::diagnostics::record(format!(
                                     "live: {:?} {}",
@@ -707,9 +755,11 @@ async fn realtime_loop(
                 let _ = link.send(LinkSignal::Disconnected);
             }
         }
+        let wait = live_retry_after(failures);
+        failures = failures.saturating_add(1);
         tokio::select! {
-            _ = tokio::time::sleep(REALTIME_RETRY) => {}
-            _ = live_retry.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+            _ = live_retry.notified() => failures = 0,
         }
     }
 }
@@ -1116,17 +1166,21 @@ mod tests {
     }
 
     #[test]
-    fn a_personal_account_retries_slowly_and_other_failures_keep_the_short_wait() {
+    fn a_personal_account_retries_slowly_and_other_failures_back_off_quickly() {
         assert_eq!(
-            retry_after(&ConnectionState::UnsupportedAccount),
+            retry_after(&ConnectionState::UnsupportedAccount, 0),
             Duration::from_secs(60)
         );
         assert_eq!(
-            retry_after(&ConnectionState::LoginRequired),
-            Duration::from_secs(8)
+            retry_after(&ConnectionState::LoginRequired, 0),
+            Duration::from_secs(2)
         );
         assert_eq!(
-            retry_after(&ConnectionState::Failed("down".into())),
+            retry_after(&ConnectionState::Failed("down".into()), 1),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            retry_after(&ConnectionState::Failed("down".into()), 99),
             Duration::from_secs(8)
         );
     }
@@ -1138,6 +1192,14 @@ mod tests {
         assert_eq!(consumer_refusal(false), ConsumerRefusal::RetryWithoutOsSso);
         #[cfg(not(windows))]
         assert_eq!(consumer_refusal(false), ConsumerRefusal::FollowPersonal);
+    }
+
+    #[test]
+    fn live_reconnect_starts_quickly_and_caps_its_backoff() {
+        assert_eq!(live_retry_after(0), Duration::from_secs(2));
+        assert_eq!(live_retry_after(1), Duration::from_secs(4));
+        assert_eq!(live_retry_after(2), Duration::from_secs(8));
+        assert_eq!(live_retry_after(99), Duration::from_secs(8));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -29,6 +29,22 @@ const QUIT_GRACE: Duration = Duration::from_secs(5);
 /// MSAL cache (needed for consumer authz → SkypeToken). Cookie-only probes against /me
 /// return 401 even when the SPA shell is painted.
 const PERSONAL_READY_EXPRESSION: &str = "(async () => { const now = Date.now(); for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i); let entry; try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; } if (!entry || entry.credentialType !== 'AccessToken' || (entry.tokenType && entry.tokenType !== 'Bearer') || typeof entry.secret !== 'string' || !entry.secret || Number(entry.expiresOn) * 1000 <= now) continue; if (/auth\\.fl\\.teams\\.microsoft\\.com/i.test(entry.target || '')) return true; } return false; })()";
+const TEAMS_AUTH_STORAGE_CLEAR: &str = r#"(async () => {
+    const failures = [];
+    try { localStorage.clear(); } catch (error) { failures.push(String(error)); }
+    try { sessionStorage.clear(); } catch (error) { failures.push(String(error)); }
+    try {
+        if (globalThis.caches) {
+            await Promise.all((await caches.keys()).map((key) => caches.delete(key)));
+        }
+    } catch (error) { failures.push(String(error)); }
+    try {
+        if (navigator.serviceWorker) {
+            await Promise.all((await navigator.serviceWorker.getRegistrations()).map((registration) => registration.unregister()));
+        }
+    } catch (error) { failures.push(String(error)); }
+    return failures.length === 0;
+})()"#;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -695,6 +711,67 @@ impl Browser {
             .await
     }
 
+    /// Clears Teams page storage in the managed profile before starting a fresh sign-in window.
+    /// Microsoft identity cookies and unrelated sites are intentionally left intact.
+    pub async fn login_window_after_clearing_teams_data(&self) -> Result<(), BrowserError> {
+        self.ensure_running().await?;
+        self.wake(App::Teams).await?;
+        self.clear_teams_auth_storage().await?;
+        self.login_window().await
+    }
+
+    async fn clear_teams_auth_storage(&self) -> Result<(), BrowserError> {
+        let deadline = Instant::now() + OPEN_TAB_TIMEOUT;
+        loop {
+            let tabs = self.tabs().await?;
+            let teams_tabs: Vec<_> = tabs
+                .iter()
+                .filter(|tab| tab.app == Some(App::Teams) && !tab.parked)
+                .collect();
+            if !teams_tabs.is_empty() {
+                for tab in teams_tabs {
+                    let value = if let Some(bidi) = &self.inner.bidi {
+                        bidi.evaluate(&tab.id, TEAMS_AUTH_STORAGE_CLEAR).await?
+                    } else {
+                        let url = format!(
+                            "ws://127.0.0.1:{}/devtools/page/{}",
+                            self.inner.config.port, tab.id
+                        );
+                        let result = cdp_call(
+                            &url,
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": TEAMS_AUTH_STORAGE_CLEAR,
+                                "awaitPromise": true,
+                                "returnByValue": true,
+                            }),
+                            CDP_TIMEOUT,
+                        )
+                        .await?;
+                        result
+                            .pointer("/result/value")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    if value != Value::Bool(true) {
+                        return Err(BrowserError::Cdp(format!(
+                            "Teams authentication storage cleanup did not complete for tab {}",
+                            tab.id
+                        )));
+                    }
+                }
+                log::info!("cleared Teams page storage before opening the sign-in window");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(BrowserError::Cdp(
+                    "no active Teams tab was available to clear before sign-in".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The visible window, opened on `urls` unless it is already showing.
     /// A guest sign-in passes that tenant's Teams URL.
     pub async fn login_window_at(&self, urls: Vec<String>) -> Result<(), BrowserError> {
@@ -1220,6 +1297,16 @@ mod tests {
             max,
             random_u64().wrapping_add(seed)
         ))));
+    }
+
+    #[test]
+    fn teams_sign_in_cleanup_clears_page_storage_but_keeps_identity_cookies() {
+        assert!(TEAMS_AUTH_STORAGE_CLEAR.contains("localStorage.clear()"));
+        assert!(TEAMS_AUTH_STORAGE_CLEAR.contains("sessionStorage.clear()"));
+        assert!(TEAMS_AUTH_STORAGE_CLEAR.contains("caches.delete"));
+        assert!(TEAMS_AUTH_STORAGE_CLEAR.contains("registration.unregister"));
+        assert!(!TEAMS_AUTH_STORAGE_CLEAR.contains("document.cookie"));
+        assert!(!TEAMS_AUTH_STORAGE_CLEAR.contains("deleteCookies"));
     }
 
     #[test]
